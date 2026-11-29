@@ -395,3 +395,83 @@ fn install_puts_a_working_binary_in_the_target_directory() {
     let said = all_output(&out);
     assert!(dir.0.join(".local/bin/handoff").is_file(), "{said}");
 }
+
+#[test]
+fn the_procedure_reaches_every_instruction_file_an_agent_reads() {
+    const START: &str = "<!-- handoff:procedure v1 -->";
+    const END: &str = "<!-- /handoff:procedure -->";
+
+    // A project with no instruction file gets AGENTS.md, and nothing else.
+    let dir = Scratch::new();
+    dir.ok(&["init"]);
+    let agents = fs::read_to_string(dir.0.join("AGENTS.md")).unwrap();
+    assert!(
+        agents.starts_with(START) && agents.ends_with(&format!("{END}\n")),
+        "{agents}"
+    );
+    assert!(agents.contains("`handoff check`") && agents.contains("handoff add"));
+    assert!(!dir.0.join("CLAUDE.md").exists() && !dir.0.join("GEMINI.md").exists());
+    dir.ok(&["add", "goal", "Ship it"]);
+    dir.ok(&["add", "next", "Start"]);
+    let said = all_output(&dir.ok(&["check"]));
+    assert!(
+        said.contains("handoff procedure wired into: AGENTS.md"),
+        "{said}"
+    );
+
+    // A removed or outdated block is reported, and `wire` restores it in place.
+    fs::write(
+        dir.0.join("AGENTS.md"),
+        "# My project\n\nRun `make` first.\n",
+    )
+    .unwrap();
+    let said = all_output(&dir.fails(&["check"]));
+    assert!(
+        said.contains("AGENTS.md lacks the current handoff procedure"),
+        "{said}"
+    );
+    dir.ok(&["wire"]);
+    let agents = fs::read_to_string(dir.0.join("AGENTS.md")).unwrap();
+    assert!(
+        agents.starts_with("# My project\n\nRun `make` first.\n\n<!-- handoff:procedure")
+            && agents.ends_with(&format!("{END}\n")),
+        "{agents}"
+    );
+    fs::write(
+        dir.0.join("AGENTS.md"),
+        agents.replace("`handoff check`", "outdated wording"),
+    )
+    .unwrap();
+    dir.ok(&["wire"]);
+    assert!(
+        fs::read_to_string(dir.0.join("AGENTS.md"))
+            .unwrap()
+            .contains("`handoff check`")
+    );
+
+    // Files an agent reads instead of AGENTS.md get the block too; absent ones are left alone.
+    let dir = Scratch::new();
+    fs::write(dir.0.join("CLAUDE.md"), "# Claude\n").unwrap();
+    fs::create_dir(dir.0.join(".claude")).unwrap();
+    fs::write(dir.0.join(".claude/CLAUDE.md"), "# Claude Code\n").unwrap();
+    dir.ok(&["init"]);
+    let files = ["AGENTS.md", "CLAUDE.md", ".claude/CLAUDE.md"];
+    let mut before = Vec::new();
+    for file in files {
+        let text = fs::read_to_string(dir.0.join(file)).unwrap();
+        assert!(
+            text.contains(START) && text.ends_with(&format!("{END}\n")),
+            "{file}:\n{text}"
+        );
+        before.push(fs::read(dir.0.join(file)).unwrap());
+    }
+    assert!(!dir.0.join("GEMINI.md").exists());
+    dir.ok(&["wire"]);
+    for (file, was) in files.iter().zip(before) {
+        assert_eq!(
+            fs::read(dir.0.join(file)).unwrap(),
+            was,
+            "{file} changed on a second wire"
+        );
+    }
+}

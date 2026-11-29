@@ -3,7 +3,7 @@
 //! decision and retries no dead end.
 
 use std::{
-    env, fmt, fs,
+    env, fmt, fs, io,
     ops::Range,
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -29,12 +29,35 @@ const SECRETS: &[(&str, &str)] = &[
     ("AIza", "Google API key"),
 ];
 
+const BLOCK_START: &str = "<!-- handoff:procedure v1 -->";
+const BLOCK_END: &str = "<!-- /handoff:procedure -->";
+/// Any version of the block starts with this.
+const BLOCK_PREFIX: &str = "<!-- handoff:procedure ";
+/// Project instruction files the procedure goes into, and whether `wire` creates a missing one.
+/// Every major coding agent reads `AGENTS.md`, so it is the only one created. The others are
+/// wired only when present: Claude Code, for one, reads `AGENTS.md` only when no `CLAUDE.md` exists.
+const INSTRUCTION_FILES: &[(&str, bool)] = &[
+    ("AGENTS.md", true),
+    ("CLAUDE.md", false),
+    (".claude/CLAUDE.md", false),
+    ("GEMINI.md", false),
+];
+/// Sent with every request by every agent, so it stays short; the syntax lives in `--help`.
+const PROCEDURE: &str = r##"## Handoff procedure (maintained by `handoff wire`, not by hand)
+`HANDOFF.md` is what earlier sessions learned: settled decisions, dead ends and their reasons. Follow this without being asked.
+1. First action of every session: read `HANDOFF.md`, then run `handoff check`. Where the file and the repo disagree, trust the repo.
+2. Never retry anything under "Tried and failed". Never reopen anything under "Decisions" without a new reason. Obey "Rules and constraints".
+3. Record each finding the moment it is known with `handoff add KIND TEXT [flags]` (kinds and flags: `handoff --help`): every failed approach (`fail --why`), every decision (`decision --why`), every trap (`gotcha --fix`), every constraint (`rule`), every finished piece (`done --how`, or no `--how` when unverified), every check command (`verify --cmd --expect`), every open question (`question`). A session can end at any moment.
+4. Before ending a turn with work unfinished, make `Next steps` name the exact next action (`handoff add next`).
+5. Keep `HANDOFF.md` under 200 lines and free of secrets; drop stale entries with `handoff rm`."##;
+
 const HELP: &str = "handoff — keep HANDOFF.md, the brief a fresh AI agent reads before working
 
-  handoff init [TITLE]            create HANDOFF.md (never overwrites)
+  handoff init [TITLE]            create HANDOFF.md and wire the procedure into AGENTS.md
   handoff add KIND TEXT [FLAGS]   record one finding
   handoff rm KIND [NUMBER|TEXT]   remove an entry; with neither, list them
   handoff check                   compare the file with git; flag staleness, secrets, size
+  handoff wire                    put the procedure into the instruction files agents read
   handoff install [--to DIR]       copy this binary onto PATH (default: ~/.local/bin)
   handoff --version                print the version
 
@@ -353,10 +376,12 @@ fn load() -> Result<String, String> {
     Ok(text)
 }
 
-fn write_atomic(text: &str) -> Result<(), String> {
-    let tmp = Path::new(FILE).with_extension("md.tmp");
+fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
     fs::write(&tmp, text).map_err(|err| format!("cannot write {}: {err}", tmp.display()))?;
-    swap_in(&tmp, Path::new(FILE))
+    swap_in(&tmp, path)
 }
 
 /// Move `tmp` over `dest`; on failure remove `tmp` and say why.
@@ -478,6 +503,82 @@ fn same_file(a: &Path, b: &Path) -> bool {
     }
 }
 
+#[derive(Debug, PartialEq)]
+enum Wiring {
+    Current,
+    Stale,
+    Missing,
+}
+
+fn procedure_block() -> String {
+    format!("{BLOCK_START}\n{PROCEDURE}\n{BLOCK_END}")
+}
+
+fn wiring(text: &str) -> Wiring {
+    if text.contains(&procedure_block()) {
+        Wiring::Current
+    } else if text.contains(BLOCK_PREFIX) {
+        Wiring::Stale
+    } else {
+        Wiring::Missing
+    }
+}
+
+/// `text` with the current procedure block, where an old one was or after everything else.
+fn wired(text: &str) -> String {
+    let block = procedure_block();
+    let old = text
+        .find(BLOCK_PREFIX)
+        .zip(text.find(BLOCK_END))
+        .filter(|&(start, end)| start < end);
+    let Some((start, end)) = old else {
+        let mut out = text.trim_end_matches('\n').to_string();
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        return format!("{out}{block}\n");
+    };
+    // Keep exactly one newline before whatever followed the old block.
+    let after = &text[end..];
+    let gap = if after.starts_with('\n') { "" } else { "\n" };
+    format!("{}{block}{gap}{after}", &text[..start])
+}
+
+/// Put the procedure block into every project instruction file an agent reads.
+fn wire() -> Result<(), String> {
+    let mut carriers = Vec::new();
+    for &(file, create) in INSTRUCTION_FILES {
+        let path = Path::new(file);
+        let exists = path.exists();
+        if !exists && !create {
+            continue;
+        }
+        let text = match fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => String::new(),
+            Err(err) => return Err(format!("cannot read {file}: {err}")),
+        };
+        if wiring(&text) != Wiring::Current {
+            write_atomic(path, &wired(&text))?;
+        }
+        carriers.push(file);
+    }
+    println!(
+        "Agents that read {} follow the handoff procedure on their own.",
+        carriers.join(", ")
+    );
+    if !on_path("handoff") {
+        println!("`handoff` is not on PATH, so those agents cannot run it: `handoff install`");
+    }
+    Ok(())
+}
+
+/// Whether a command of this name can be found on PATH.
+fn on_path(command: &str) -> bool {
+    env::split_paths(&env::var_os("PATH").unwrap_or_default())
+        .any(|dir| dir.join(command).is_file())
+}
+
 fn init(rest: &[&str]) -> Result<(), String> {
     if Path::new(FILE).exists() {
         return Err(format!(
@@ -513,13 +614,9 @@ fn init(rest: &[&str]) -> Result<(), String> {
     for kind in KINDS {
         lines.extend([String::new(), format!("## {}", kind.heading)]);
     }
-    write_atomic(&render(&lines))?;
-    println!(
-        "created {FILE}\nPoint every session at it; add this line to AGENTS.md or CLAUDE.md:\n  \
-         Read HANDOFF.md first and run `handoff check` before changing anything. Record each \
-         finding with `handoff add`."
-    );
-    Ok(())
+    write_atomic(Path::new(FILE), &render(&lines))?;
+    println!("created {FILE}");
+    wire()
 }
 
 fn add(args: &[&str]) -> Result<(), String> {
@@ -607,7 +704,7 @@ fn add(args: &[&str]) -> Result<(), String> {
     line.push_str(&format!(" <!-- {} {head} -->", now_rfc3339()));
     insert(&mut lines, range, line.clone());
     set_meta(&mut lines, &repo)?;
-    write_atomic(&render(&lines))?;
+    write_atomic(Path::new(FILE), &render(&lines))?;
     println!(
         "recorded in `{}`: {}",
         kind.heading,
@@ -671,7 +768,7 @@ fn remove(args: &[&str]) -> Result<(), String> {
 
     let repo = Repo::read();
     set_meta(&mut lines, &repo)?;
-    write_atomic(&render(&lines))?;
+    write_atomic(Path::new(FILE), &render(&lines))?;
     println!("removed from `{}`: {body}", kind.heading);
     Ok(())
 }
@@ -768,6 +865,30 @@ fn check() -> Result<bool, String> {
         }
     }
 
+    let mut carriers = Vec::new();
+    for &(file, create) in INSTRUCTION_FILES {
+        let path = Path::new(file);
+        if !create && !path.exists() {
+            continue;
+        }
+        match fs::read_to_string(path).map_or(Wiring::Missing, |text| wiring(&text)) {
+            Wiring::Current => carriers.push(file),
+            _ => {
+                problems += warn(format_args!(
+                    "{file} lacks the current handoff procedure; run `handoff wire`"
+                ))
+            }
+        }
+    }
+    println!(
+        "\nhandoff procedure wired into: {}",
+        if carriers.is_empty() {
+            "nothing".to_string()
+        } else {
+            carriers.join(", ")
+        }
+    );
+
     let heading = kind("verify").map_or("How to verify", |kind| kind.heading);
     let checks = entries(&lines, section(&lines, heading).unwrap_or_default());
     if !checks.is_empty() {
@@ -787,6 +908,7 @@ fn run(args: &[&str]) -> Result<bool, String> {
         ["add", rest @ ..] => add(rest)?,
         ["rm", rest @ ..] => remove(rest)?,
         ["check"] => return check(),
+        ["wire"] => wire()?,
         ["install", rest @ ..] => install(rest)?,
         ["--version" | "-V"] => println!("handoff {}", env!("CARGO_PKG_VERSION")),
         [command, ..] => return Err(format!("unknown command `{command}`\n\n{HELP}")),
