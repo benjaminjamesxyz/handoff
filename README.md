@@ -6,7 +6,17 @@ A coding agent starts every session with no memory of the last one. Whatever it 
 
 ## Install
 
-You need a Rust toolchain (edition 2024, let-chains; tested with 1.100.0). `git` on `PATH` enables the staleness check.
+**Prebuilt binary.** Download `handoff-<version>-<target>.tar.gz` for your platform from the [latest release](https://github.com/benjaminjamesxyz/handoff/releases/latest) and check it against `SHA256SUMS`. Then unpack it and let the binary install itself:
+
+```bash
+tar -xzf handoff-0.1.0-x86_64-unknown-linux-gnu.tar.gz
+./handoff-0.1.0-x86_64-unknown-linux-gnu/handoff install     # copies the binary to ~/.local/bin
+handoff --version
+```
+
+Releases cover Linux and macOS, on x86_64 and arm64.
+
+**From source.** You need a Rust toolchain (edition 2024, let-chains; tested with 1.100.0). `git` on `PATH` enables the staleness check.
 
 ```bash
 git clone https://github.com/benjaminjamesxyz/handoff.git
@@ -166,7 +176,6 @@ Background and sources for these choices:
 - The secret scan looks for nine common key patterns. It is a safety net, not a guarantee.
 - `check` compares the file with git. It does not run tests; the recorded `verify` commands are the agent's job.
 - Tested on Linux. macOS is untested. Windows is not supported: replacing an existing file by rename fails there.
-- No prebuilt binaries yet; building from source needs a Rust toolchain.
 
 ## Development
 
@@ -174,6 +183,17 @@ Background and sources for these choices:
 cargo test                             # Rust: unit tests and the CLI
 bun test tests/omp_hook.test.ts        # the omp hook, against a fake omp and a fake handoff
 ```
+
+### Cutting a release
+
+Set `version` in `Cargo.toml`, commit, then push a tag that matches it. A tag that does not match is refused.
+
+```bash
+git tag -a v0.1.0 -m "handoff 0.1.0"
+git push origin v0.1.0
+```
+
+The `Release` workflow runs the tests, builds for the four targets, and publishes the archives with `SHA256SUMS` as a GitHub release.
 
 ## License
 

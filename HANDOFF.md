@@ -1,7 +1,7 @@
 <!-- handoff:v1 -->
 # Handoff: handoff CLI: keep HANDOFF.md current for AI agents
 
-Updated: 2026-11-29T19:56:14Z · branch `master` · HEAD `36fa703` · tree: dirty (10 paths)
+Updated: 2026-11-29T20:06:44Z · branch `master` · HEAD `0defc6a` · tree: dirty (2 paths)
 
 > **Next agent:** read this whole file before changing anything, then run `handoff check`.
 > Where this file and the repo disagree, trust the repo. Record every finding as you go
@@ -13,6 +13,7 @@ Updated: 2026-11-29T19:56:14Z · branch `master` · HEAD `36fa703` · tree: dirt
 ## Next steps
 - Run `handoff install` when the user wants the binary on PATH (default ~/.local/bin, or --to DIR) <!-- 2026-11-29T19:30:43Z 22a16c5 -->
 - Watch the first real omp sessions with the stop gate; if it holds up trivial turns, narrow the gate (for example to tracked source changes only) <!-- 2026-11-29T19:56:14Z 36fa703 -->
+- Cut the first release when the user agrees: git tag -a v0.1.0 -m 'handoff 0.1.0' && git push origin v0.1.0. The Release workflow has not run on GitHub yet. <!-- 2026-11-29T20:06:44Z 0defc6a -->
 
 ## Tried and failed — do not retry
 - Passing format_args! from a match arm into warn(fmt::Arguments) — why it failed: E0716/E0597: the temporary is freed at the end of the arm; warn takes impl Display and the arms call format! instead <!-- 2026-11-29T19:24:34Z no-head -->
@@ -20,6 +21,7 @@ Updated: 2026-11-29T19:56:14Z · branch `master` · HEAD `36fa703` · tree: dirt
 - Removing lines while iterating entries(&lines, ..) — why it failed: E0502: the iterator borrows lines; collect the indices first, then remove in reverse <!-- 2026-11-29T19:24:34Z no-head -->
 - Mapping the check() success flag straight onto the exit code with i32::from — why it failed: i32::from(true) is 1, the failure code, so every check exited inverted; map with |ok| i32::from(!ok) <!-- 2026-11-29T19:56:14Z 36fa703 -->
 - Wiring after HANDOFF.md was stamped, so init made its own file stale — why it failed: AGENTS.md, .claude and .omp counted as work done since the last update; init now wires first and wire restamps <!-- 2026-11-29T19:56:14Z 36fa703 -->
+- Packaging step used mkdir dist/<name> without -p on a fresh checkout — why it failed: dist/ does not exist before the step, so mkdir failed; simulating the workflow's shell steps locally caught it <!-- 2026-11-29T20:06:44Z 0defc6a -->
 
 ## Decisions — do not reopen without a new reason
 - The tool makes bounded line edits (insert, replace, remove, restamp Updated:) and never re-renders the file — why: agents and people may hand-edit entries; a re-render from a parsed struct would drop them — rejected: parse into a struct and rewrite the whole file <!-- 2026-11-29T19:24:34Z no-head -->
@@ -30,6 +32,7 @@ Updated: 2026-11-29T19:56:14Z · branch `master` · HEAD `36fa703` · tree: dirt
 - serde_json (preserve_order) is the only dependency, for merging hooks into .claude/settings.json — why: hand-rolled JSON merging risks corrupting a user's settings; one ubiquitous crate is the smaller risk — rejected: string surgery on JSON; hooking only projects without settings <!-- 2026-11-29T19:56:14Z 36fa703 -->
 - The stop gate blocks only on staleness (HEAD, branch or tree differ from the recorded state), never on empty sections, size or secrets — why: those are not caused by the turn that is ending, and a gate that cannot be satisfied traps the session <!-- 2026-11-29T19:56:14Z 36fa703 -->
 - HANDOFF.md's own modification is left out of the tree state — why: writing the handoff is not work; with a tracked HANDOFF.md every add would otherwise make the file stale again <!-- 2026-11-29T19:56:14Z 36fa703 -->
+- Release workflow: tag v<version> must equal the Cargo.toml version; Linux and macOS on x86_64 and arm64; GitHub-owned actions plus Bun's setup action only — why: a tag that lies about the version is worse than no release; a small supply chain; Windows is unsupported by the code itself — rejected: third-party release actions; cross-compiling Linux arm64 on an x86_64 runner <!-- 2026-11-29T20:06:44Z 0defc6a -->
 
 ## Rules and constraints
 - Sections are located by exact heading text (## <heading>); keep headings byte-identical when editing by hand <!-- 2026-11-29T19:24:34Z no-head -->
