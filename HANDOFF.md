@@ -1,0 +1,43 @@
+<!-- handoff:v1 -->
+# Handoff: handoff CLI: keep HANDOFF.md current for AI agents
+
+Updated: 2026-11-29T19:25:41Z · branch `master` · no commits yet
+
+> **Next agent:** read this whole file before changing anything, then run `handoff check`.
+> Where this file and the repo disagree, trust the repo. Record every finding as you go
+> with `handoff add`: a session can end at any moment.
+
+## Goal
+- A dependency-free Rust CLI that creates HANDOFF.md and records each finding into it, so a fresh agent repeats no settled decision and no dead end — done when: cargo clippy -D warnings and cargo test are clean, and `handoff check` passes on this repo <!-- 2026-11-29T19:24:34Z no-head -->
+
+## Next steps
+- Decide with the user whether to run cargo install --path . so `handoff` is on PATH <!-- 2026-11-29T19:24:34Z no-head -->
+- Optional, not built: a session-start hook (omp or Claude Code) that runs `handoff check` automatically <!-- 2026-11-29T19:24:34Z no-head -->
+
+## Tried and failed — do not retry
+- Passing format_args! from a match arm into warn(fmt::Arguments) — why it failed: E0716/E0597: the temporary is freed at the end of the arm; warn takes impl Display and the arms call format! instead <!-- 2026-11-29T19:24:34Z no-head -->
+- Binding a &str returned by a helper that takes &dir.file() — why it failed: E0716: the temporary String dies at the end of the let statement; bind it first (let file = dir.file();), see tests/cli.rs <!-- 2026-11-29T19:24:34Z no-head -->
+- Removing lines while iterating entries(&lines, ..) — why it failed: E0502: the iterator borrows lines; collect the indices first, then remove in reverse <!-- 2026-11-29T19:24:34Z no-head -->
+
+## Decisions — do not reopen without a new reason
+- Zero dependencies: std only, hand-rolled RFC3339 (Hinnant civil_from_days) and argument parsing — why: agents must be able to audit and install it trivially — rejected: clap and chrono <!-- 2026-11-29T19:24:34Z no-head -->
+- The tool makes bounded line edits (insert, replace, remove, restamp Updated:) and never re-renders the file — why: agents and people may hand-edit entries; a re-render from a parsed struct would drop them — rejected: parse into a struct and rewrite the whole file <!-- 2026-11-29T19:24:34Z no-head -->
+- check never runs the commands recorded under How to verify — why: a repo file must not become arbitrary code execution at session start; it prints them for the agent to run <!-- 2026-11-29T19:24:34Z no-head -->
+- One HANDOFF.md in the working directory, updated in place — why: one file to find, and the 200-line budget forces pruning — rejected: a handoffs/<timestamp>.md chain, which duplicates dead ends across files <!-- 2026-11-29T19:24:34Z no-head -->
+- Refuse to touch a HANDOFF.md without the <!-- handoff:v1 --> marker — why: an agent-written handoff would otherwise be edited or replaced silently <!-- 2026-11-29T19:24:34Z no-head -->
+
+## Rules and constraints
+- Sections are located by exact heading text (## <heading>); keep headings byte-identical when editing by hand <!-- 2026-11-29T19:24:34Z no-head -->
+- Never put secrets in HANDOFF.md; name where they live <!-- 2026-11-29T19:24:34Z no-head -->
+
+## Gotchas
+
+## Done — do not redo
+- init, add, rm, check implemented in src/main.rs — verified by: cargo test: 4 unit + 4 CLI tests pass; clippy -D warnings clean on rustc 1.100.0 <!-- 2026-11-29T19:25:41Z no-head -->
+
+## How to verify
+- Lint — run: `cargo clippy --all-targets --all-features -- -D warnings` — expect: Finished, no warnings <!-- 2026-11-29T19:24:34Z no-head -->
+- Tests — run: `cargo test` — expect: 8 tests pass in about 1s <!-- 2026-11-29T19:25:41Z no-head -->
+
+## Open questions
+- Install into ~/.cargo/bin with cargo install --path .? Not done: it changes the user's PATH and the name may collide with another handoff tool <!-- 2026-11-29T19:25:41Z no-head -->

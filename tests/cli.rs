@@ -1,0 +1,346 @@
+//! Runs the built binary in throwaway directories, the way an agent would.
+
+use std::{
+    fs,
+    path::PathBuf,
+    process::{Command, Output},
+    sync::atomic::{AtomicUsize, Ordering},
+};
+
+const EXE: &str = env!("CARGO_BIN_EXE_handoff");
+
+/// A throwaway directory, deleted when dropped.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new() -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "handoff-test-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).expect("create scratch dir");
+        Self(dir)
+    }
+
+    /// An empty git repository with one commit on `main`.
+    fn repo() -> Self {
+        let dir = Self::new();
+        dir.git(&["init", "-q", "-b", "main"]);
+        dir.git(&["commit", "-q", "--allow-empty", "-m", "init"]);
+        dir
+    }
+
+    fn git(&self, args: &[&str]) {
+        let out = Command::new("git")
+            .current_dir(&self.0)
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.com",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn head(&self) -> String {
+        let out = Command::new("git")
+            .current_dir(&self.0)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .expect("run git");
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    }
+
+    fn handoff(&self, args: &[&str]) -> Output {
+        Command::new(EXE)
+            .current_dir(&self.0)
+            .args(args)
+            .output()
+            .expect("run handoff")
+    }
+
+    fn ok(&self, args: &[&str]) -> Output {
+        let out = self.handoff(args);
+        assert!(
+            out.status.success(),
+            "handoff {args:?} failed:\n{}",
+            all_output(&out)
+        );
+        out
+    }
+
+    fn fails(&self, args: &[&str]) -> Output {
+        let out = self.handoff(args);
+        assert!(!out.status.success(), "handoff {args:?} should have failed");
+        out
+    }
+
+    fn file(&self) -> String {
+        fs::read_to_string(self.0.join("HANDOFF.md")).expect("read HANDOFF.md")
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn all_output(out: &Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+}
+
+/// The body of a section: its text up to the next heading.
+fn section<'a>(file: &'a str, heading: &str) -> &'a str {
+    let (_, rest) = file
+        .split_once(&format!("## {heading}\n"))
+        .unwrap_or_else(|| panic!("heading `{heading}` missing:\n{file}"));
+    rest.split("\n## ").next().unwrap().trim_end()
+}
+
+#[test]
+fn findings_are_recorded_where_a_fresh_agent_reads_them() {
+    let dir = Scratch::repo();
+    dir.ok(&["init", "Durable webhook retries"]);
+    let file = dir.file();
+    assert!(
+        file.contains(&format!("HEAD `{}`", &dir.head()[..7])),
+        "{file}"
+    );
+    assert!(
+        file.find("## Tried and failed").unwrap() < file.find("## Done").unwrap(),
+        "{file}"
+    );
+
+    // A fresh file is not ready to resume from: no goal, no next step.
+    let out = dir.fails(&["check"]);
+    let said = all_output(&out);
+    assert!(
+        said.contains("`## Goal` is empty") && said.contains("`## Next steps` is empty"),
+        "{said}"
+    );
+
+    dir.ok(&[
+        "add",
+        "goal",
+        "Retries survive a deploy",
+        "--done",
+        "scripts/kill_during_retry.sh passes",
+    ]);
+    dir.ok(&["add", "next", "Make the 3 schedule tests deterministic"]);
+    dir.fails(&["add", "bogus", "x"]);
+
+    // A dead end without its reason gets retried, so it is refused.
+    dir.fails(&["add", "fail", "LISTEN/NOTIFY to wake workers"]);
+    dir.ok(&[
+        "add",
+        "fail",
+        "LISTEN/NOTIFY to wake workers",
+        "--why",
+        "notifications sent while no worker is connected are lost",
+    ]);
+    let entry = "- LISTEN/NOTIFY to wake workers — why it failed: notifications sent while no \
+                 worker is connected are lost <!-- ";
+    assert!(
+        section(&dir.file(), "Tried and failed — do not retry").starts_with(entry),
+        "{}",
+        dir.file()
+    );
+
+    // Recording the same dead end again changes nothing.
+    let before = dir.file();
+    let out = dir.fails(&[
+        "add",
+        "fail",
+        "LISTEN/NOTIFY   to wake WORKERS",
+        "--why",
+        "other",
+    ]);
+    assert!(
+        all_output(&out).contains("already recorded"),
+        "{}",
+        all_output(&out)
+    );
+    assert_eq!(dir.file(), before);
+
+    dir.ok(&[
+        "add",
+        "done",
+        "Worker claims jobs with SKIP LOCKED",
+        "--how",
+        "test_no_double_claim passes",
+    ]);
+    dir.ok(&["add", "done", "Backoff schedule"]);
+    let file = dir.file();
+    let done = section(&file, "Done — do not redo");
+    assert!(
+        done.contains("Backoff schedule — verified by: NOT VERIFIED")
+            && done.contains("verified by: test_no_double_claim passes"),
+        "{done}"
+    );
+    dir.ok(&[
+        "add",
+        "decision",
+        "Queue in Postgres, not Redis",
+        "--why",
+        "platform team runs no new stateful service",
+        "--rejected",
+        "Redis streams",
+    ]);
+    dir.fails(&[
+        "add",
+        "decision",
+        "Queue in Postgres",
+        "--rejected",
+        "Redis",
+    ]);
+    dir.fails(&["add", "verify", "Fast check"]);
+    dir.ok(&[
+        "add",
+        "verify",
+        "Fast check",
+        "--cmd",
+        "pytest tests/retries -q",
+        "--expect",
+        "all pass in about 20s",
+    ]);
+
+    let out = dir.ok(&["check"]);
+    let said = all_output(&out);
+    assert!(
+        said.contains("pytest tests/retries -q")
+            && said.contains("current:")
+            && !said.contains("WARN"),
+        "{said}"
+    );
+
+    // Work that happened since the last update makes the file stale.
+    dir.git(&["commit", "-q", "--allow-empty", "-m", "later"]);
+    fs::write(dir.0.join("schedule.py"), "x").unwrap();
+    let said = all_output(&dir.fails(&["check"]));
+    assert!(
+        said.contains("HEAD moved from")
+            && said.contains("working tree changed")
+            && said.contains("?? schedule.py"),
+        "{said}"
+    );
+
+    // Recording anything restamps it from git.
+    dir.ok(&[
+        "add",
+        "gotcha",
+        "time.sleep races the worker loop",
+        "--fix",
+        "frozen_clock fixture",
+    ]);
+    dir.ok(&["check"]);
+    dir.git(&["switch", "-q", "-c", "feat/retries"]);
+    let said = all_output(&dir.fails(&["check"]));
+    assert!(
+        said.contains("branch changed: `main` -> `feat/retries`"),
+        "{said}"
+    );
+}
+
+#[test]
+fn it_never_edits_a_file_it_did_not_write() {
+    let dir = Scratch::new();
+    let out = dir.fails(&["add", "rule", "Never edit generated files"]);
+    assert!(
+        all_output(&out).contains("handoff init"),
+        "{}",
+        all_output(&out)
+    );
+
+    let hand_written = "# Handoff\n\nWritten by an agent from a template.\n";
+    fs::write(dir.0.join("HANDOFF.md"), hand_written).unwrap();
+    for args in [&["add", "rule", "x"][..], &["rm", "rule", "x"], &["check"]] {
+        let out = dir.fails(args);
+        assert!(
+            all_output(&out).contains("was not written by `handoff`"),
+            "{}",
+            all_output(&out)
+        );
+    }
+    assert_eq!(dir.file(), hand_written);
+    dir.fails(&["init"]);
+}
+
+#[test]
+fn the_goal_is_replaced_and_entries_can_be_removed() {
+    let dir = Scratch::new();
+    dir.ok(&["init"]);
+    assert!(dir.file().contains("no git repository"), "{}", dir.file());
+
+    dir.ok(&["add", "goal", "First draft"]);
+    dir.ok(&["add", "goal", "Ship it", "--done", "make test passes"]);
+    let file = dir.file();
+    let goal = section(&file, "Goal");
+    assert!(
+        goal.starts_with("- Ship it — done when: make test passes <!-- ")
+            && goal.ends_with(" no-head -->"),
+        "{goal}"
+    );
+    assert!(!dir.file().contains("First draft"));
+
+    dir.ok(&["add", "question", "Email the customer on dead deliveries?"]);
+    dir.ok(&["add", "question", "Keep the old timer behind the flag?"]);
+    let said = all_output(&dir.fails(&["rm", "question"]));
+    assert!(
+        said.contains("2: Keep the old timer behind the flag?"),
+        "{said}"
+    );
+    assert!(all_output(&dir.fails(&["rm", "question", "e"])).contains("matches 2 entries"));
+    assert!(all_output(&dir.fails(&["rm", "question", "9"])).contains("there is no #9"));
+    assert!(all_output(&dir.fails(&["rm", "question", "zzz"])).contains("no entry"));
+
+    dir.ok(&["rm", "question", "old timer"]);
+    dir.ok(&["rm", "question", "1"]);
+    assert_eq!(section(&dir.file(), "Open questions"), "");
+
+    assert!(all_output(&dir.fails(&["check"])).contains("`## Next steps` is empty"));
+    dir.ok(&["add", "next", "Start"]);
+    dir.ok(&["check"]);
+
+    // A repository without commits still has a branch.
+    dir.git(&["init", "-q", "-b", "main"]);
+    let said = all_output(&dir.ok(&["check"]));
+    assert!(said.contains("branch `main` · no commits yet"), "{said}");
+}
+
+#[test]
+fn check_flags_secrets_and_bloat() {
+    let dir = Scratch::new();
+    dir.ok(&["init"]);
+    dir.ok(&["add", "goal", "Ship it"]);
+    dir.ok(&["add", "next", "Start"]);
+    dir.ok(&["add", "rule", "Deploy with -----BEGIN RSA PRIVATE KEY-----"]);
+    let said = all_output(&dir.fails(&["check"]));
+    assert!(said.contains("possible private key on line"), "{said}");
+
+    dir.ok(&["rm", "rule", "1"]);
+    for n in 0..200 {
+        dir.ok(&[
+            "add",
+            "gotcha",
+            &format!("Trap {n}: the fixture is not reset between tests"),
+        ]);
+    }
+    let said = all_output(&dir.fails(&["check"]));
+    assert!(said.contains("over the budget"), "{said}");
+}
