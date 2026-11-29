@@ -67,6 +67,12 @@ jobs:
       - name: Checksums
         run: cd dist && sha256sum *.tar.gz > SHA256SUMS
       - name: GitHub release
-        run: gh release create "$GITHUB_REF_NAME" dist/* --title "handoff $GITHUB_REF_NAME" --generate-notes
+        # The failure text goes into an annotation, which is readable without logging in.
+        run: |
+          if ! gh release create "$GITHUB_REF_NAME" dist/* --title "handoff $GITHUB_REF_NAME" --generate-notes > release.log 2>&1; then
+            gh api "repos/$GITHUB_REPOSITORY" --jq '.permissions' >> release.log 2>&1
+            echo "::error::$(tr '\n' ' ' < release.log | cut -c1-700)"
+            exit 1
+          fi
         env:
           GH_TOKEN: ${{ github.token }}
