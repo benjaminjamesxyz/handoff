@@ -76,3 +76,5 @@ jobs:
           fi
         env:
           GH_TOKEN: ${{ github.token }}
+          # The job has no checkout; without this gh looks for a git repository and fails.
+          GH_REPO: ${{ github.repository }}

@@ -1,7 +1,7 @@
 <!-- handoff:v1 -->
 # Handoff: handoff CLI: keep HANDOFF.md current for AI agents
 
-Updated: 2026-11-29T20:06:44Z · branch `master` · HEAD `0defc6a` · tree: dirty (2 paths)
+Updated: 2026-11-29T20:14:47Z · branch `master` · HEAD `a390a62` · tree: dirty (1 paths)
 
 > **Next agent:** read this whole file before changing anything, then run `handoff check`.
 > Where this file and the repo disagree, trust the repo. Record every finding as you go
@@ -13,7 +13,7 @@ Updated: 2026-11-29T20:06:44Z · branch `master` · HEAD `0defc6a` · tree: dirt
 ## Next steps
 - Run `handoff install` when the user wants the binary on PATH (default ~/.local/bin, or --to DIR) <!-- 2026-11-29T19:30:43Z 22a16c5 -->
 - Watch the first real omp sessions with the stop gate; if it holds up trivial turns, narrow the gate (for example to tracked source changes only) <!-- 2026-11-29T19:56:14Z 36fa703 -->
-- Cut the first release when the user agrees: git tag -a v0.1.0 -m 'handoff 0.1.0' && git push origin v0.1.0. The Release workflow has not run on GitHub yet. <!-- 2026-11-29T20:06:44Z 0defc6a -->
+- Tag v0.1.0 was pushed twice (moved to the commit with the workflow fix). Confirm the Release run published the release; if it failed again, read the publish job's annotation through the checks API, which is public <!-- 2026-11-29T20:14:47Z a390a62 -->
 
 ## Tried and failed — do not retry
 - Passing format_args! from a match arm into warn(fmt::Arguments) — why it failed: E0716/E0597: the temporary is freed at the end of the arm; warn takes impl Display and the arms call format! instead <!-- 2026-11-29T19:24:34Z no-head -->
@@ -22,6 +22,7 @@ Updated: 2026-11-29T20:06:44Z · branch `master` · HEAD `0defc6a` · tree: dirt
 - Mapping the check() success flag straight onto the exit code with i32::from — why it failed: i32::from(true) is 1, the failure code, so every check exited inverted; map with |ok| i32::from(!ok) <!-- 2026-11-29T19:56:14Z 36fa703 -->
 - Wiring after HANDOFF.md was stamped, so init made its own file stale — why it failed: AGENTS.md, .claude and .omp counted as work done since the last update; init now wires first and wire restamps <!-- 2026-11-29T19:56:14Z 36fa703 -->
 - Packaging step used mkdir dist/<name> without -p on a fresh checkout — why it failed: dist/ does not exist before the step, so mkdir failed; simulating the workflow's shell steps locally caught it <!-- 2026-11-29T20:06:44Z 0defc6a -->
+- gh release create in a job without a checkout — why it failed: gh resolves the repository through git and fails with 'not a git repository'; set GH_REPO to github.repository <!-- 2026-11-29T20:14:47Z a390a62 -->
 
 ## Decisions — do not reopen without a new reason
 - The tool makes bounded line edits (insert, replace, remove, restamp Updated:) and never re-renders the file — why: agents and people may hand-edit entries; a re-render from a parsed struct would drop them — rejected: parse into a struct and rewrite the whole file <!-- 2026-11-29T19:24:34Z no-head -->
