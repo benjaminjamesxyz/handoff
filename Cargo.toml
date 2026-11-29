@@ -4,3 +4,5 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+# Reading and merging the hook entries in an agent's `.claude/settings.json`.
+serde_json = { version = "1", features = ["preserve_order"] }

@@ -1,0 +1,40 @@
+{
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "command -v handoff >/dev/null 2>&1 || exit 0; exec handoff hook prompt",
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "command -v handoff >/dev/null 2>&1 || exit 0; exec handoff hook stop",
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "PostToolUseFailure": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "command -v handoff >/dev/null 2>&1 || exit 0; exec handoff hook failure",
+            "timeout": 15
+          }
+        ]
+      }
+    ]
+  }
+}

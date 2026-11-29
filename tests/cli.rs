@@ -2,8 +2,9 @@
 
 use std::{
     fs,
+    io::Write,
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::{Command, Output, Stdio},
     sync::atomic::{AtomicUsize, Ordering},
 };
 
@@ -474,4 +475,144 @@ fn the_procedure_reaches_every_instruction_file_an_agent_reads() {
             "{file} changed on a second wire"
         );
     }
+}
+
+/// Run the binary with something on its stdin, the way an agent's hook does.
+fn fed(dir: &Path, args: &[&str], input: &str) -> Output {
+    let mut child = Command::new(EXE)
+        .current_dir(dir)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("run handoff");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn hooks_make_the_agent_record_without_anyone_reminding_it() {
+    let dir = Scratch::repo();
+    dir.ok(&["init"]);
+    let settings = dir.0.join(".claude/settings.json");
+    assert!(
+        fs::read_to_string(&settings)
+            .unwrap()
+            .contains("handoff hook stop")
+    );
+    assert!(dir.0.join(".omp/hooks/pre/handoff.ts").is_file());
+    dir.ok(&["add", "goal", "Ship work.rs"]);
+
+    // Nothing happened since the last write: the gate is silent.
+    let out = fed(&dir.0, &["hook", "stop"], "{}");
+    assert!(
+        out.status.success() && out.stderr.is_empty(),
+        "{}",
+        all_output(&out)
+    );
+    let out = dir.ok(&["hook", "prompt"]);
+    assert!(
+        all_output(&out).contains("HANDOFF.md is up to date"),
+        "{}",
+        all_output(&out)
+    );
+
+    // Work happened: the gate sends the agent back with the commands that record it.
+    fs::write(dir.0.join("work.rs"), "fn main() {}").unwrap();
+    let said = all_output(&dir.ok(&["hook", "prompt"]));
+    assert!(
+        said.contains("STALE") && said.contains("working tree changed"),
+        "{said}"
+    );
+    let out = fed(&dir.0, &["hook", "stop"], r#"{"stop_hook_active": false}"#);
+    let said = all_output(&out);
+    assert_eq!(out.status.code(), Some(2), "{said}");
+    assert!(
+        said.contains("handoff add fail")
+            && said.contains("handoff add next")
+            && said.contains("work.rs"),
+        "{said}"
+    );
+    // A hook that is already continuing from a refusal never refuses again.
+    let out = fed(&dir.0, &["hook", "stop"], r#"{"stop_hook_active": true}"#);
+    assert!(out.status.success(), "{}", all_output(&out));
+
+    // One recording restamps the file, and the session may stop.
+    dir.ok(&["add", "next", "Finish work.rs"]);
+    let out = fed(&dir.0, &["hook", "stop"], "{}");
+    assert!(out.status.success(), "{}", all_output(&out));
+
+    // The same with HANDOFF.md itself under git: writing it is not work.
+    dir.git(&["add", "-A"]);
+    dir.git(&["commit", "-q", "-m", "wip"]);
+    fs::write(dir.0.join("work.rs"), "fn main() { 1 }").unwrap();
+    assert_eq!(fed(&dir.0, &["hook", "stop"], "{}").status.code(), Some(2));
+    dir.ok(&["add", "done", "Changed work.rs", "--how", "not yet"]);
+    let out = fed(&dir.0, &["hook", "stop"], "{}");
+    assert!(out.status.success(), "{}", all_output(&out));
+    dir.ok(&["check"]);
+
+    // A failed command comes back with the `handoff add fail` that records it.
+    let out = fed(
+        &dir.0,
+        &["hook", "failure"],
+        r#"{"tool_name":"Bash","tool_input":{"command":"cargo test"},"error":"Exit code 101\nerror[E0432]: unresolved import"}"#,
+    );
+    let said = all_output(&out);
+    assert!(
+        said.contains("additionalContext")
+            && said.contains(
+                r#"handoff add fail \"cargo test\" --why \"error[E0432]: unresolved import\""#
+            ),
+        "{said}"
+    );
+    let out = fed(
+        &dir.0,
+        &["hook", "failure"],
+        r#"{"tool_name":"Edit","error":"x"}"#,
+    );
+    assert!(out.stdout.is_empty(), "{}", all_output(&out));
+
+    // Without a handoff file every hook stays silent.
+    fs::remove_file(dir.0.join("HANDOFF.md")).unwrap();
+    for event in ["prompt", "stop", "failure"] {
+        let out = dir.ok(&["hook", event]);
+        assert!(out.stdout.is_empty() && out.stderr.is_empty(), "{event}");
+    }
+
+    // An existing settings file keeps everything of its own; `unwire` removes only ours.
+    let mine = r#"{"permissions":{"allow":["Bash(make)"]},"hooks":{"Stop":[{"hooks":[{"type":"command","command":"mine.sh"}]}]}}"#;
+    fs::write(&settings, mine).unwrap();
+    dir.ok(&["wire"]);
+    let wired = fs::read_to_string(&settings).unwrap();
+    assert!(
+        wired.contains("mine.sh")
+            && wired.contains("Bash(make)")
+            && wired.contains("handoff hook stop"),
+        "{wired}"
+    );
+    dir.ok(&["wire"]);
+    assert_eq!(fs::read_to_string(&settings).unwrap(), wired);
+    dir.ok(&["unwire"]);
+    let unwired = fs::read_to_string(&settings).unwrap();
+    assert!(
+        unwired.contains("mine.sh") && !unwired.contains("handoff hook"),
+        "{unwired}"
+    );
+    assert!(!dir.0.join(".omp/hooks/pre/handoff.ts").exists());
+
+    // Settings that are not JSON are reported and left alone.
+    fs::write(&settings, "not json").unwrap();
+    let said = all_output(&dir.ok(&["wire"]));
+    assert!(
+        said.contains("is not valid JSON") && said.contains("fix it"),
+        "{said}"
+    );
+    assert_eq!(fs::read_to_string(&settings).unwrap(), "not json");
 }

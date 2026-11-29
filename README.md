@@ -2,7 +2,7 @@
 
 Keeps `HANDOFF.md` current for AI coding agents: every failed attempt, decision and gotcha is recorded with its reason, so a fresh session never repeats a dead end or reopens a settled choice.
 
-A coding agent starts every session with no memory of the last one. Whatever it learned (why an approach failed, why a design was chosen, which test is flaky) lives only in that conversation, so the next session pays for the same lessons again. `handoff` gives those lessons one place to live, and wires itself into the instructions the agent already reads, so recording them is not something anyone has to remember.
+A coding agent starts every session with no memory of the last one. Whatever it learned (why an approach failed, why a design was chosen, which test is flaky) lives only in that conversation, so the next session pays for the same lessons again. `handoff` gives those lessons one place to live. It wires itself into the instructions the agent already reads and, where the harness has hooks, it refuses to let a session stop until the file is current.
 
 ## Install
 
@@ -68,11 +68,13 @@ The next session reads it and knows, without asking: not to propose Redis, not t
 
 | Command | What it does |
 | --- | --- |
-| `handoff init [TITLE]` | Create `HANDOFF.md` and wire the procedure into `AGENTS.md`. Never overwrites. |
+| `handoff init [TITLE]` | Create `HANDOFF.md` and wire the procedure and hooks. Never overwrites. |
 | `handoff add KIND TEXT [FLAGS]` | Record one finding. |
 | `handoff rm KIND [NUMBER\|TEXT]` | Remove an entry. With neither, list them. |
 | `handoff check` | Compare the file with git; flag staleness, secrets and size. |
-| `handoff wire` | Put the procedure into the instruction files agents read. |
+| `handoff wire [--no-hooks]` | Put the procedure into the instruction files agents read, and the hooks into the harnesses that have them. |
+| `handoff unwire` | Remove the hooks. The instruction files stay as they are. |
+| `handoff hook EVENT` | What those hooks run: `prompt`, `stop` or `failure`. |
 | `handoff install [--to DIR]` | Copy the binary onto `PATH` (default `~/.local/bin`). |
 | `handoff --version` | Print the version. |
 
@@ -98,30 +100,44 @@ Sections appear in this order: what stops an agent from repeating a mistake come
 
 ```console
 $ handoff check
-HANDOFF.md: 45 lines, 4525 bytes
-recorded: 2026-11-29T19:35:43Z · branch `master` · HEAD `bef5956` · tree: dirty (4 paths)
-current:  2026-11-29T19:41:45Z · branch `master` · HEAD `7175bc2` · tree: clean
-WARN  HEAD moved from `bef5956`: 2 commit(s) since the last update, so claims about the code may be stale
-WARN  working tree changed: dirty (4 paths) -> clean
-
+HANDOFF.md: 29 lines, 1031 bytes
+recorded: 2026-11-29T19:55:53Z · branch `retries-queue` · HEAD `974bc67` · tree: dirty (3 paths)
+current:  2026-11-29T19:55:53Z · branch `retries-queue` · HEAD `8079a69` · tree: clean
+WARN  HEAD moved from `974bc67`: 2 commit(s) since the last update, so claims about the code may be stale
+WARN  working tree changed: dirty (3 paths) -> clean
 handoff procedure wired into: AGENTS.md
+hooks wired into: Claude Code, omp
 
 Run before continuing (this tool never runs them):
-  Tests — run: `cargo test` — expect: 10 tests pass in about 1s
-  Lint — run: `cargo clippy --all-targets --all-features -- -D warnings` — expect: Finished, no warnings
+  Fast check — run: `pytest tests/retries -q` — expect: all pass in about 20s
 ```
 
 Every write restamps the `Updated:` line from git, so `check` can tell a fresh file from a stale one. A handoff is a set of claims to verify, not the truth: where the file and the repository disagree, the repository wins.
 
 `check` also fails when the file is over 200 lines or 25 KiB, when `Goal` or `Next steps` is empty, when a line looks like a secret, or when an instruction file lacks the procedure.
 
-## How agents pick it up
+## Making it automatic
 
-`handoff init` writes a short procedure block into the project's instruction files. From then on an agent that reads them is told to read `HANDOFF.md` and run `handoff check` first, never to retry a recorded dead end, and to record each finding with `handoff add` as it works.
+Nobody has to remember to run these commands. `handoff init` does two things so that the agent does them on its own.
+
+**Instructions.** A procedure block goes into the project's instruction files. It tells an agent to read `HANDOFF.md` and run `handoff check` first, never to retry a recorded dead end, and to record each finding in the same step as the work it describes: the goal when a task starts, a dead end the moment something fails, a decision the moment it chooses, finished work once verified, and the exact next action before it stops.
 
 - The block always goes into `AGENTS.md`, which is created when missing. Claude Code, Codex, Copilot CLI, Cursor, Antigravity and OpenCode all read it.
 - Claude Code reads `AGENTS.md` only when no `CLAUDE.md` exists. So `CLAUDE.md`, `.claude/CLAUDE.md` and `GEMINI.md` also get the block when they are present. They are never created.
 - For a project that already has a `HANDOFF.md`, `handoff wire` adds or refreshes the block. Running it again changes nothing.
+
+**Hooks**, for the harnesses that have them: Claude Code (`.claude/settings.json`) and omp (`.omp/hooks/pre/handoff.ts`). Each gets three:
+
+| Hook | When it runs | What it does |
+| --- | --- | --- |
+| Brief | before each prompt | Puts the state of `HANDOFF.md` and the recording rule into the agent's context. |
+| Stop gate | when the agent tries to stop | If the repository changed since the last `handoff add`, sends the agent back with the exact commands to record the work. Any recording restamps the file and opens the gate. |
+| Failure nudge | after a failed shell command | Hands the agent the `handoff add fail "..." --why "..."` for that command. It is up to the agent whether the failure was a real dead end. |
+
+- Existing settings are merged, never replaced. What was there stays.
+- If `handoff` is not on `PATH`, every hook stays silent. Run `handoff install` first.
+- `handoff wire --no-hooks` installs only the instructions. `handoff unwire` removes the hooks and keeps the instructions.
+- A turn that changed nothing in the repository is never held up.
 
 ## Design notes
 
@@ -130,6 +146,8 @@ Every write restamps the `Updated:` line from git, so `check` can tell a fresh f
 - **Mechanical facts come from git, not from the model's memory.** The tool stamps the branch, HEAD and tree state itself and makes one bounded line edit per command; it never rewrites the file, so hand edits survive.
 - **`check` never runs the recorded commands.** A file in a repository must not become code execution at session start. It prints them for the agent to run.
 - **A file the tool did not write is left alone.** `HANDOFF.md` must carry the `<!-- handoff:v1 -->` marker.
+- **A session does not stop on a stale file.** The stop gate blocks only when the repository changed since the last recording, and a hook that cannot run `handoff` fails open.
+- **A failed command comes back with the command that records it.** Deciding whether a failure is a dead end takes judgment, so the hook offers the `handoff add fail` and the agent decides.
 
 Background and sources for these choices:
 
@@ -138,15 +156,24 @@ Background and sources for these choices:
 - [How Claude remembers your project](https://code.claude.com/docs/en/memory): the 200-line and 25 KiB limits, and instructions as context rather than enforcement.
 - [Effective harnesses for long-running agents](https://www.anthropic.com/research/effective-harnesses-for-long-running-agents): a progress file plus git history is how a fresh session gets its bearings.
 - [AGENTS.md in every coding agent](https://leanopstech.com/blog/agents-md-every-coding-agent): which agents read which instruction file.
+- [Claude Code hooks reference](https://code.claude.com/docs/en/hooks): the `UserPromptSubmit`, `Stop` and `PostToolUseFailure` events the hooks use.
 
 ## Limits
 
-- The procedure block is an instruction, not enforcement. An agent can still skip it; a hook would be per-agent.
-- omp drops every context file named `AGENTS.md` from task subagents, so they do not receive the procedure.
+- Hooks exist only for Claude Code and omp. Other agents get the procedure block, which is an instruction they can still skip.
+- The stop gate adds one or two commands to every turn that changed the repository.
+- omp's gate does not fire for task subagents, and omp drops `AGENTS.md` from them.
 - The secret scan looks for nine common key patterns. It is a safety net, not a guarantee.
 - `check` compares the file with git. It does not run tests; the recorded `verify` commands are the agent's job.
 - Tested on Linux. macOS is untested. Windows is not supported: replacing an existing file by rename fails there.
 - No prebuilt binaries yet; building from source needs a Rust toolchain.
+
+## Development
+
+```bash
+cargo test                             # Rust: unit tests and the CLI
+bun test tests/omp_hook.test.ts        # the omp hook, against a fake omp and a fake handoff
+```
 
 ## License
 

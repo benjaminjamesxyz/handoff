@@ -3,12 +3,15 @@
 //! decision and retries no dead end.
 
 use std::{
-    env, fmt, fs, io,
+    env, fmt, fs,
+    io::{self, IsTerminal, Read},
     ops::Range,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     time::{SystemTime, UNIX_EPOCH},
 };
+
+use serde_json::{Value, json};
 
 const FILE: &str = "HANDOFF.md";
 const MARKER: &str = "<!-- handoff:v1 -->";
@@ -44,22 +47,33 @@ const INSTRUCTION_FILES: &[(&str, bool)] = &[
 ];
 /// Sent with every request by every agent, so it stays short; the syntax lives in `--help`.
 const PROCEDURE: &str = r##"## Handoff procedure (maintained by `handoff wire`, not by hand)
-`HANDOFF.md` is what earlier sessions learned: settled decisions, dead ends and their reasons. Follow this without being asked.
+`HANDOFF.md` is what earlier sessions learned: settled decisions, dead ends and their reasons. Follow this without being asked; nobody will remind you.
 1. First action of every session: read `HANDOFF.md`, then run `handoff check`. Where the file and the repo disagree, trust the repo.
 2. Never retry anything under "Tried and failed". Never reopen anything under "Decisions" without a new reason. Obey "Rules and constraints".
-3. Record each finding the moment it is known with `handoff add KIND TEXT [flags]` (kinds and flags: `handoff --help`): every failed approach (`fail --why`), every decision (`decision --why`), every trap (`gotcha --fix`), every constraint (`rule`), every finished piece (`done --how`, or no `--how` when unverified), every check command (`verify --cmd --expect`), every open question (`question`). A session can end at any moment.
-4. Before ending a turn with work unfinished, make `Next steps` name the exact next action (`handoff add next`).
-5. Keep `HANDOFF.md` under 200 lines and free of secrets; drop stale entries with `handoff rm`."##;
+3. Record findings as they happen, not at the end, with `handoff add KIND TEXT [flags]` (kinds and flags: `handoff --help`), in the same step as the work they describe:
+   - you start a task: `goal "..." --done "the check that proves it"`
+   - an approach, command or library fails you: `fail "what was tried" --why "why it failed"`
+   - you choose between alternatives: `decision "what" --why "why" --rejected "the other option"`
+   - the user states a preference, a constraint or a forbidden action: `rule "..."`
+   - something non-obvious bites: `gotcha "the trap" --fix "the workaround"`
+   - you finish and verify a piece of work: `done "what" --how "how it was verified"`
+   - you learn a command that checks the work: `verify "label" --cmd "command" --expect "healthy result"`
+   - only the user can answer something: `question "..."`
+   A session can end at any moment.
+4. Before ending a turn with work unfinished, make `Next steps` name the exact next action (`handoff add next "..."`; `handoff rm next TEXT` for steps that are done).
+5. Keep `HANDOFF.md` under 200 lines and free of secrets."##;
 
 const HELP: &str = "handoff — keep HANDOFF.md, the brief a fresh AI agent reads before working
 
-  handoff init [TITLE]            create HANDOFF.md and wire the procedure into AGENTS.md
+  handoff init [TITLE]            create HANDOFF.md and wire the procedure and hooks
   handoff add KIND TEXT [FLAGS]   record one finding
   handoff rm KIND [NUMBER|TEXT]   remove an entry; with neither, list them
   handoff check                   compare the file with git; flag staleness, secrets, size
-  handoff wire                    put the procedure into the instruction files agents read
-  handoff install [--to DIR]       copy this binary onto PATH (default: ~/.local/bin)
-  handoff --version                print the version
+  handoff wire [--no-hooks]       put the procedure into instruction files and hooks into agent settings
+  handoff unwire                  remove the hooks again; the instruction files stay
+  handoff hook EVENT              what those hooks run: prompt, stop or failure
+  handoff install [--to DIR]      copy this binary onto PATH (default: ~/.local/bin)
+  handoff --version               print the version
 
 KIND       records                     FLAGS
   goal     what to achieve              --done CHECK
@@ -231,7 +245,13 @@ impl Repo {
             branch: git_line(&["branch", "--show-current"]),
             head: git_line(&["rev-parse", "--verify", "HEAD"]),
             changed: git_line(&["status", "--porcelain"])
-                .map(|status| status.lines().map(str::to_string).collect())
+                .map(|status| {
+                    status
+                        .lines()
+                        .filter(|line| !line.ends_with(FILE))
+                        .map(str::to_string)
+                        .collect()
+                })
                 .unwrap_or_default(),
         }
     }
@@ -544,8 +564,25 @@ fn wired(text: &str) -> String {
     format!("{}{block}{gap}{after}", &text[..start])
 }
 
-/// Put the procedure block into every project instruction file an agent reads.
-fn wire() -> Result<(), String> {
+const CLAUDE_SETTINGS: &str = ".claude/settings.json";
+const OMP_HOOK: &str = ".omp/hooks/pre/handoff.ts";
+/// What `handoff wire` installs for omp; it only forwards omp's events to `handoff hook`.
+const OMP_HOOK_SOURCE: &str = include_str!("../hooks/omp-handoff.ts");
+/// Marks our entries inside an agent's own hook configuration.
+const HOOK_COMMAND: &str = "handoff hook ";
+
+const GATE: &str = "Update HANDOFF.md before stopping; the next session would otherwise start from a stale picture. Record only what applies to the work you just did:
+- a dead end you hit:      handoff add fail \"what was tried\" --why \"why it failed\"
+- a choice you settled:    handoff add decision \"what\" --why \"why\" --rejected \"alternative\"
+- work you finished:       handoff add done \"what\" --how \"how it was verified\"
+- a trap or a constraint:  handoff add gotcha \"the trap\" --fix \"the workaround\"   or   handoff add rule \"the constraint\"
+- the exact next action:   handoff add next \"...\"
+Any `handoff add` also restamps the file. If nothing applies, record the next action alone. Then stop again with your normal final answer; do not describe this bookkeeping unless asked.";
+
+/// Put the procedure into every instruction file an agent reads, and unless `hooks` is false,
+/// the hooks into every harness that can run them. Returns the lines to show the user.
+fn wire(hooks: bool) -> Result<Vec<String>, String> {
+    let mut report = Vec::new();
     let mut carriers = Vec::new();
     for &(file, create) in INSTRUCTION_FILES {
         let path = Path::new(file);
@@ -560,17 +597,176 @@ fn wire() -> Result<(), String> {
         };
         if wiring(&text) != Wiring::Current {
             write_atomic(path, &wired(&text))?;
+            report.push(format!("wired the procedure into {file}"));
         }
         carriers.push(file);
     }
-    println!(
+    report.push(format!(
         "Agents that read {} follow the handoff procedure on their own.",
         carriers.join(", ")
-    );
+    ));
+    if hooks {
+        wire_hooks(&mut report)?;
+    }
     if !on_path("handoff") {
-        println!("`handoff` is not on PATH, so those agents cannot run it: `handoff install`");
+        report.push(
+            "`handoff` is not on PATH, so those agents cannot run it: `handoff install`"
+                .to_string(),
+        );
+    }
+    // Wiring changed files; restamp so `check` does not blame the next session for it.
+    if let Ok(text) = load() {
+        let mut lines = to_lines(&text);
+        set_meta(&mut lines, &Repo::read())?;
+        write_atomic(Path::new(FILE), &render(&lines))?;
+    }
+    Ok(report)
+}
+
+/// Hook the harnesses that can run them: Claude Code through `.claude/settings.json`, omp
+/// through a project hook file. Each gets the brief before a prompt, the stop gate and the
+/// failure nudge; see `hook`.
+fn wire_hooks(report: &mut Vec<String>) -> Result<(), String> {
+    let path = Path::new(CLAUDE_SETTINGS);
+    match read_settings() {
+        Ok(mut settings) => {
+            let mut hooks = settings["hooks"].as_object().cloned().unwrap_or_default();
+            if update_hooks(&mut hooks, true) {
+                settings["hooks"] = Value::Object(hooks);
+                write_json(path, &settings)?;
+                report.push(format!(
+                    "wired hooks into {CLAUDE_SETTINGS} (Claude Code): brief, stop gate, failure nudge"
+                ));
+            }
+        }
+        Err(problem) => report.push(format!(
+            "{problem}; fix it and run `handoff wire` again to hook Claude Code"
+        )),
+    }
+    if fs::read_to_string(OMP_HOOK).ok().as_deref() != Some(OMP_HOOK_SOURCE) {
+        fs::create_dir_all(
+            Path::new(OMP_HOOK)
+                .parent()
+                .expect("a file path has a parent"),
+        )
+        .map_err(|err| format!("cannot create the directory of {OMP_HOOK}: {err}"))?;
+        write_atomic(Path::new(OMP_HOOK), OMP_HOOK_SOURCE)?;
+        report.push(format!(
+            "wired {OMP_HOOK} (omp): brief, stop gate, failure nudge"
+        ));
     }
     Ok(())
+}
+
+/// Remove the hooks; the instruction files stay as they are.
+fn unwire() -> Result<(), String> {
+    if fs::read_to_string(CLAUDE_SETTINGS).is_ok_and(|text| text.contains(HOOK_COMMAND)) {
+        let mut settings = read_settings()?;
+        let mut hooks = settings["hooks"].as_object().cloned().unwrap_or_default();
+        update_hooks(&mut hooks, false);
+        if hooks.is_empty() {
+            if let Some(object) = settings.as_object_mut() {
+                object.remove("hooks");
+            }
+        } else {
+            settings["hooks"] = Value::Object(hooks);
+        }
+        write_json(Path::new(CLAUDE_SETTINGS), &settings)?;
+        println!("removed the hooks from {CLAUDE_SETTINGS}");
+    }
+    if Path::new(OMP_HOOK).exists() {
+        fs::remove_file(OMP_HOOK).map_err(|err| format!("cannot remove {OMP_HOOK}: {err}"))?;
+        println!("removed {OMP_HOOK}");
+    }
+    Ok(())
+}
+
+/// The project's Claude Code settings, or why they cannot be edited.
+fn read_settings() -> Result<Value, String> {
+    let text = fs::read_to_string(CLAUDE_SETTINGS).unwrap_or_default();
+    if text.trim().is_empty() {
+        return Ok(json!({}));
+    }
+    match serde_json::from_str(&text) {
+        Ok(settings @ Value::Object(_)) => Ok(settings),
+        Ok(_) => Err(format!("{CLAUDE_SETTINGS} is not a JSON object")),
+        Err(err) => Err(format!("{CLAUDE_SETTINGS} is not valid JSON ({err})")),
+    }
+}
+
+fn write_json(path: &Path, settings: &Value) -> Result<(), String> {
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        fs::create_dir_all(parent)
+            .map_err(|err| format!("cannot create {}: {err}", parent.display()))?;
+    }
+    let mut text = serde_json::to_string_pretty(settings).expect("serializing JSON cannot fail");
+    text.push('\n');
+    write_atomic(path, &text)
+}
+
+/// The hook groups for Claude Code, by event.
+fn claude_hooks() -> [(&'static str, Value); 3] {
+    [
+        ("UserPromptSubmit", hook_group("", "prompt")),
+        ("Stop", hook_group("", "stop")),
+        ("PostToolUseFailure", hook_group("Bash", "failure")),
+    ]
+}
+
+fn hook_group(matcher: &str, event: &str) -> Value {
+    json!({
+        "matcher": matcher,
+        "hooks": [{
+            "type": "command",
+            // The guard keeps a missing binary from failing every prompt or stop.
+            "command": format!("command -v handoff >/dev/null 2>&1 || exit 0; exec {HOOK_COMMAND}{event}"),
+            "timeout": 15,
+        }],
+    })
+}
+
+fn is_ours(group: &Value) -> bool {
+    group["hooks"].as_array().is_some_and(|handlers| {
+        handlers.iter().any(|handler| {
+            handler["command"]
+                .as_str()
+                .is_some_and(|command| command.contains(HOOK_COMMAND))
+        })
+    })
+}
+
+/// Add our groups to, or remove them from, a `hooks` object. `false` when it already is as wanted.
+fn update_hooks(hooks: &mut serde_json::Map<String, Value>, add: bool) -> bool {
+    let before = hooks.clone();
+    for (event, group) in claude_hooks() {
+        match hooks.get_mut(event).and_then(Value::as_array_mut) {
+            Some(groups) => {
+                groups.retain(|group| !is_ours(group));
+                if add {
+                    groups.push(group);
+                }
+            }
+            None if add => {
+                hooks.insert(event.to_string(), json!([group]));
+            }
+            None => {}
+        }
+    }
+    hooks.retain(|_, groups| groups.as_array().is_none_or(|groups| !groups.is_empty()));
+    hooks != &before
+}
+
+/// Which harnesses currently have our hooks.
+fn hook_carriers() -> Vec<&'static str> {
+    let claude = fs::read_to_string(CLAUDE_SETTINGS).is_ok_and(|text| text.contains(HOOK_COMMAND));
+    let omp = Path::new(OMP_HOOK).is_file();
+    [claude.then_some("Claude Code"), omp.then_some("omp")]
+        .into_iter()
+        .flatten()
+        .collect()
 }
 
 /// Whether a command of this name can be found on PATH.
@@ -596,12 +792,14 @@ fn init(rest: &[&str]) -> Result<(), String> {
     } else {
         rest.join(" ")
     };
+    // Wiring first: the recorded tree then already contains the files wiring created.
+    let report = wire(true)?;
     let mut lines = vec![
         MARKER.to_string(),
         format!("# Handoff: {title}"),
         String::new(),
+        updated_line(&Repo::read()),
     ];
-    lines.push(updated_line(&Repo::read()));
     lines.extend(
         [
             "",
@@ -616,7 +814,10 @@ fn init(rest: &[&str]) -> Result<(), String> {
     }
     write_atomic(Path::new(FILE), &render(&lines))?;
     println!("created {FILE}");
-    wire()
+    for line in report {
+        println!("{line}");
+    }
+    Ok(())
 }
 
 fn add(args: &[&str]) -> Result<(), String> {
@@ -627,7 +828,6 @@ fn add(args: &[&str]) -> Result<(), String> {
         return Err(format!("unknown KIND `{name}`\n\n{HELP}"));
     };
 
-    let one_line = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut text = None;
     let mut values: Vec<Option<&str>> = vec![None; kind.fields.len()];
     let mut args = rest.iter().copied();
@@ -782,51 +982,107 @@ fn quoted(value: Option<&str>) -> String {
     value.map_or("(none)".to_string(), |value| format!("`{value}`"))
 }
 
-/// `false` when the file is stale or unusable as it stands.
-fn check() -> Result<bool, String> {
+/// Everything `handoff check` reports, before it is worded for a terminal or a hook.
+struct Audit {
+    lines: usize,
+    bytes: usize,
+    recorded: String,
+    current: String,
+    /// The repository moved on since the last write: why a session must not stop yet.
+    stale: Vec<String>,
+    /// Everything else that is wrong with the file.
+    other: Vec<String>,
+    changed_paths: Vec<String>,
+    carriers: Vec<&'static str>,
+    hooks: Vec<&'static str>,
+    checks: Vec<String>,
+}
+
+impl Audit {
+    /// A few lines for the start of a turn: the state of the file, then the rule.
+    fn brief(&self) -> String {
+        let state = self
+            .current
+            .split_once(" · ")
+            .map_or(self.current.as_str(), |(_, state)| state);
+        let mut brief = if self.stale.is_empty() {
+            format!("[handoff] HANDOFF.md is up to date with the repository ({state}).\n")
+        } else {
+            format!(
+                "[handoff] HANDOFF.md is STALE; trust the repository over it:\n{}\n",
+                self.stale
+                    .iter()
+                    .map(|change| format!("  - {change}"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            )
+        };
+        brief.push_str(
+            "Read HANDOFF.md before acting on this project. Never retry anything under \"Tried and \
+             failed\" and never reopen a \"Decisions\" entry without a new reason. Record findings as \
+             you work, in the same step as the work: `goal` when a task starts, `fail --why` on every \
+             dead end, `decision --why` on every choice, `done --how` on verified work, `next` for the \
+             exact next action (`handoff --help`).",
+        );
+        if !self.checks.is_empty() {
+            brief.push_str("\nRun before continuing: ");
+            brief.push_str(&self.checks.join("; "));
+            brief.push('.');
+        }
+        brief
+    }
+}
+
+fn audit() -> Result<Audit, String> {
     let text = load()?;
     let lines = to_lines(&text);
     let meta = parse_meta(&lines);
     let now = Repo::read();
-    let mut problems = 0;
-
-    println!("{FILE}: {} lines, {} bytes", lines.len(), text.len());
+    let mut audit = Audit {
+        lines: lines.len(),
+        bytes: text.len(),
+        recorded: meta
+            .line
+            .strip_prefix("Updated: ")
+            .unwrap_or_default()
+            .to_string(),
+        current: now.summary(&now_rfc3339()),
+        stale: Vec::new(),
+        other: Vec::new(),
+        changed_paths: now.changed.iter().take(10).cloned().collect(),
+        carriers: Vec::new(),
+        hooks: hook_carriers(),
+        checks: Vec::new(),
+    };
     if lines.len() > MAX_LINES || text.len() > MAX_BYTES {
-        problems += warn(format_args!(
-            "over the budget of {MAX_LINES} lines / 25 KiB; agents drop the rest when they load \
-             the file. Prune with `handoff rm`"
+        audit.other.push(format!(
+            "over the budget of {MAX_LINES} lines / 25 KiB; agents drop the rest when they load the \
+             file. Prune with `handoff rm`"
         ));
     }
-
     if meta.line.is_empty() {
-        problems += warn(format_args!(
-            "`Updated:` line is missing, so the file's age is unknown"
-        ));
-    } else {
-        println!(
-            "recorded: {}",
-            meta.line.strip_prefix("Updated: ").unwrap_or_default()
-        );
+        audit
+            .other
+            .push("`Updated:` line is missing, so the file's age is unknown".to_string());
     }
-    println!("current:  {}", now.summary(&now_rfc3339()));
-
     if let Some(old) = meta.head.as_deref()
         && now.head_short() != Some(old)
     {
-        let since = git_line(&["rev-list", "--count", &format!("{old}..HEAD")]);
-        problems += warn(match since {
-            Some(n) => format!(
-                "HEAD moved from `{old}`: {n} commit(s) since the last update, so claims \
-                 about the code may be stale"
-            ),
-            None => format!(
-                "recorded HEAD `{old}` is not in the current history (rebased or switched?); \
-                 re-check everything"
-            ),
-        });
+        audit.stale.push(
+            match git_line(&["rev-list", "--count", &format!("{old}..HEAD")]) {
+                Some(n) => format!(
+                    "HEAD moved from `{old}`: {n} commit(s) since the last update, so claims about \
+                     the code may be stale"
+                ),
+                None => format!(
+                    "recorded HEAD `{old}` is not in the current history (rebased or switched?); \
+                     re-check everything"
+                ),
+            },
+        );
     }
     if meta.branch.is_some() && meta.branch != now.branch {
-        problems += warn(format_args!(
+        audit.stale.push(format!(
             "branch changed: {} -> {}",
             quoted(meta.branch.as_deref()),
             quoted(now.branch.as_deref())
@@ -835,99 +1091,235 @@ fn check() -> Result<bool, String> {
     if let Some(n) = meta.changed
         && n != now.changed.len()
     {
-        problems += warn(format_args!(
+        audit.stale.push(format!(
             "working tree changed: {} -> {}",
             tree(n),
             tree(now.changed.len())
         ));
-        for path in now.changed.iter().take(10) {
-            println!("    {path}");
-        }
     }
-
     for kind in KINDS
         .iter()
         .filter(|kind| kind.single || kind.name == "next")
     {
         if entries(&lines, section(&lines, kind.heading).unwrap_or_default()).is_empty() {
-            problems += warn(format_args!("`## {}` is empty", kind.heading));
+            audit.other.push(format!("`## {}` is empty", kind.heading));
         }
     }
-
     for (i, line) in lines.iter().enumerate() {
         for &(needle, what) in SECRETS {
             if line.contains(needle) {
-                problems += warn(format_args!(
+                audit.other.push(format!(
                     "possible {what} on line {}: remove it and name where the secret lives",
                     i + 1
                 ));
             }
         }
     }
-
-    let mut carriers = Vec::new();
     for &(file, create) in INSTRUCTION_FILES {
         let path = Path::new(file);
         if !create && !path.exists() {
             continue;
         }
         match fs::read_to_string(path).map_or(Wiring::Missing, |text| wiring(&text)) {
-            Wiring::Current => carriers.push(file),
-            _ => {
-                problems += warn(format_args!(
-                    "{file} lacks the current handoff procedure; run `handoff wire`"
-                ))
-            }
+            Wiring::Current => audit.carriers.push(file),
+            _ => audit.other.push(format!(
+                "{file} lacks the current handoff procedure; run `handoff wire`"
+            )),
         }
     }
-    println!(
-        "\nhandoff procedure wired into: {}",
-        if carriers.is_empty() {
-            "nothing".to_string()
-        } else {
-            carriers.join(", ")
-        }
-    );
-
     let heading = kind("verify").map_or("How to verify", |kind| kind.heading);
-    let checks = entries(&lines, section(&lines, heading).unwrap_or_default());
-    if !checks.is_empty() {
-        println!("\nRun before continuing (this tool never runs them):");
-        for (_, body) in checks {
-            println!("  {body}");
+    audit.checks = entries(&lines, section(&lines, heading).unwrap_or_default())
+        .into_iter()
+        .map(|(_, body)| body.to_string())
+        .collect();
+    Ok(audit)
+}
+
+fn listed(items: &[&str]) -> String {
+    if items.is_empty() {
+        "nothing".to_string()
+    } else {
+        items.join(", ")
+    }
+}
+
+/// `false` when the file is stale or unusable as it stands.
+fn check() -> Result<bool, String> {
+    let audit = audit()?;
+    println!("{FILE}: {} lines, {} bytes", audit.lines, audit.bytes);
+    if !audit.recorded.is_empty() {
+        println!("recorded: {}", audit.recorded);
+    }
+    println!("current:  {}", audit.current);
+    let mut problems = 0;
+    for change in &audit.stale {
+        problems += warn(format_args!("{change}"));
+    }
+    if audit
+        .stale
+        .iter()
+        .any(|change| change.starts_with("working tree"))
+    {
+        for path in &audit.changed_paths {
+            println!("    {path}");
         }
     }
-
+    for problem in &audit.other {
+        problems += warn(format_args!("{problem}"));
+    }
+    println!("handoff procedure wired into: {}", listed(&audit.carriers));
+    println!("hooks wired into: {}", listed(&audit.hooks));
+    if !audit.checks.is_empty() {
+        println!("\nRun before continuing (this tool never runs them):");
+        for check in &audit.checks {
+            println!("  {check}");
+        }
+    }
     Ok(problems == 0)
 }
 
-fn run(args: &[&str]) -> Result<bool, String> {
+/// What an agent's hooks call. Never fails the hook: a missing or foreign `HANDOFF.md` must not
+/// break a session. `2` means "keep working" (the stop gate).
+fn hook(event: &str) -> Result<i32, String> {
+    if !matches!(event, "prompt" | "stop" | "failure") {
+        return Err(format!("`handoff hook prompt|stop|failure`\n\n{HELP}"));
+    }
+    let Ok(audit) = audit() else {
+        return Ok(0);
+    };
+    let mut text = String::new();
+    if !io::stdin().is_terminal() {
+        let _ = io::stdin().read_to_string(&mut text);
+    }
+    let input: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+    match event {
+        "prompt" => println!("{}", audit.brief()),
+        "stop" if audit.stale.is_empty() || input["stop_hook_active"] == json!(true) => {}
+        "stop" => {
+            eprintln!("HANDOFF.md is behind the work you just did:");
+            for change in &audit.stale {
+                eprintln!("  {change}");
+            }
+            for path in &audit.changed_paths {
+                eprintln!("    {path}");
+            }
+            eprintln!("{GATE}");
+            return Ok(2);
+        }
+        "failure" => {
+            if let Some(nudge) = failure_nudge(&input) {
+                println!("{nudge}");
+            }
+        }
+        _ => unreachable!("checked above"),
+    }
+    Ok(0)
+}
+
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Cut `text` to at most `max` characters, for a suggested command.
+fn clip(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        text.to_string()
+    } else {
+        format!("{}…", text.chars().take(max).collect::<String>())
+    }
+}
+
+fn is_error_line(line: &str) -> bool {
+    let line = line.to_lowercase();
+    [
+        "error",
+        "failed",
+        "panic",
+        "not found",
+        "no such",
+        "denied",
+        "traceback",
+        "exception",
+        "undefined",
+        "unresolved",
+    ]
+    .iter()
+    .any(|word| line.contains(word))
+}
+
+/// A failed tool call, as the harness reports it on stdin, phrased as the `handoff add fail`
+/// that records it. Only Bash: other tools' failures are edits the agent is still making.
+fn failure_nudge(input: &Value) -> Option<String> {
+    if input["tool_name"] != "Bash" {
+        return None;
+    }
+    let quote = |text: &str| clip(text, 120).replace('"', "'");
+    let command = quote(&one_line(input["tool_input"]["command"].as_str()?));
+    let error = input["error"].as_str()?;
+    let mut lines = error
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with("Exit code"));
+    let why = quote(
+        lines
+            .clone()
+            .find(|line| is_error_line(line))
+            .or_else(|| lines.next())?,
+    );
+    let context = format!(
+        "A command just failed. If it was a dead end, record it now so that nobody retries it:\n  \
+         handoff add fail \"{command}\" --why \"{why}\"\nSkip this if it was a typo, a missing file \
+         you then created, or a check that merely found nothing."
+    );
+    Some(
+        json!({
+            "hookSpecificOutput": {
+                "hookEventName": "PostToolUseFailure",
+                "additionalContext": context,
+            },
+        })
+        .to_string(),
+    )
+}
+
+fn run(args: &[&str]) -> Result<i32, String> {
     match args {
         [] | ["help" | "--help" | "-h"] => println!("{HELP}"),
         ["init", rest @ ..] => init(rest)?,
         ["add", rest @ ..] => add(rest)?,
         ["rm", rest @ ..] => remove(rest)?,
-        ["check"] => return check(),
-        ["wire"] => wire()?,
+        ["check"] => return check().map(|ok| i32::from(!ok)),
+        ["wire", flags @ ..] => {
+            let hooks = match flags {
+                [] => true,
+                ["--no-hooks"] => false,
+                _ => return Err(format!("`handoff wire [--no-hooks]`\n\n{HELP}")),
+            };
+            for line in wire(hooks)? {
+                println!("{line}");
+            }
+        }
+        ["unwire"] => unwire()?,
+        ["hook", event] => return hook(event),
         ["install", rest @ ..] => install(rest)?,
         ["--version" | "-V"] => println!("handoff {}", env!("CARGO_PKG_VERSION")),
         [command, ..] => return Err(format!("unknown command `{command}`\n\n{HELP}")),
     }
-    Ok(true)
+    Ok(0)
 }
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    let ok = match run(&args) {
-        Ok(ok) => ok,
+    let code = match run(&args) {
+        Ok(code) => code,
         Err(err) => {
             eprintln!("handoff: {err}");
-            false
+            1
         }
     };
-    if !ok {
-        std::process::exit(1);
+    if code != 0 {
+        std::process::exit(code);
     }
 }
 
@@ -976,5 +1368,48 @@ mod tests {
     fn same_subject_ignores_wording_after_the_dash() {
         assert!(same_subject("a  B — why: x", "A b — why: y"));
         assert!(!same_subject("abc", "abd"));
+    }
+
+    #[test]
+    fn hooks_merge_into_existing_settings_without_touching_them() {
+        let settings = json!({
+            "permissions": { "allow": ["Bash(make)"] },
+            "hooks": { "Stop": [{ "hooks": [{ "type": "command", "command": "mine.sh" }] }] }
+        });
+        let mut hooks = settings["hooks"].as_object().cloned().unwrap();
+        assert!(update_hooks(&mut hooks, true));
+        assert!(!update_hooks(&mut hooks, true));
+        let wired = Value::Object(hooks);
+        assert_eq!(wired["Stop"].as_array().unwrap().len(), 2);
+        assert_eq!(wired["Stop"][0]["hooks"][0]["command"], "mine.sh");
+        assert_eq!(
+            wired["Stop"][1]["hooks"][0]["command"],
+            format!("command -v handoff >/dev/null 2>&1 || exit 0; exec {HOOK_COMMAND}stop")
+        );
+        assert_eq!(wired["PostToolUseFailure"][0]["matcher"], "Bash");
+
+        let mut hooks = wired.as_object().cloned().unwrap();
+        assert!(update_hooks(&mut hooks, false));
+        assert!(!update_hooks(&mut hooks, false));
+        let unwired = Value::Object(hooks);
+        assert_eq!(unwired["Stop"].as_array().unwrap().len(), 1);
+        assert!(unwired.get("UserPromptSubmit").is_none());
+    }
+
+    #[test]
+    fn failure_nudge_offers_the_matching_command() {
+        let input = json!({
+            "tool_name": "Bash",
+            "tool_input": { "command": "cargo   test\n--release" },
+            "error": "Exit code 101\nwarning: unused\nerror[E0432]: unresolved import `foo`",
+        });
+        let nudge = failure_nudge(&input).unwrap();
+        assert!(
+            nudge.contains(
+                r##"handoff add fail \"cargo test --release\" --why \"error[E0432]: unresolved import `foo`\""##
+            ),
+            "{nudge}"
+        );
+        assert!(failure_nudge(&json!({ "tool_name": "Edit", "error": "x" })).is_none());
     }
 }
