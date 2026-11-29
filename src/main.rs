@@ -5,7 +5,7 @@
 use std::{
     env, fmt, fs,
     ops::Range,
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -35,6 +35,8 @@ const HELP: &str = "handoff — keep HANDOFF.md, the brief a fresh AI agent read
   handoff add KIND TEXT [FLAGS]   record one finding
   handoff rm KIND [NUMBER|TEXT]   remove an entry; with neither, list them
   handoff check                   compare the file with git; flag staleness, secrets, size
+  handoff install [--to DIR]       copy this binary onto PATH (default: ~/.local/bin)
+  handoff --version                print the version
 
 KIND       records                     FLAGS
   goal     what to achieve              --done CHECK
@@ -351,15 +353,19 @@ fn load() -> Result<String, String> {
     Ok(text)
 }
 
-/// shortcut: `rename` over an existing file is not atomic on Windows; fine for a Linux/macOS CLI.
 fn write_atomic(text: &str) -> Result<(), String> {
     let tmp = Path::new(FILE).with_extension("md.tmp");
     fs::write(&tmp, text).map_err(|err| format!("cannot write {}: {err}", tmp.display()))?;
-    if let Err(err) = fs::rename(&tmp, FILE) {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("cannot replace {FILE}: {err}"));
-    }
-    Ok(())
+    swap_in(&tmp, Path::new(FILE))
+}
+
+/// Move `tmp` over `dest`; on failure remove `tmp` and say why.
+/// shortcut: `rename` over an existing file is not atomic on Windows; fine for a Linux/macOS CLI.
+fn swap_in(tmp: &Path, dest: &Path) -> Result<(), String> {
+    fs::rename(tmp, dest).map_err(|err| {
+        let _ = fs::remove_file(tmp);
+        format!("cannot replace {}: {err}", dest.display())
+    })
 }
 
 fn to_lines(text: &str) -> Vec<String> {
@@ -424,6 +430,52 @@ fn insert(lines: &mut Vec<String>, range: Range<usize>, line: String) {
         .find(|&i| !lines[i].trim().is_empty())
         .map_or(start, |i| i + 1);
     lines.insert(at, line);
+}
+
+/// Copy the running binary into a directory on PATH (default `~/.local/bin`).
+fn install(args: &[&str]) -> Result<(), String> {
+    let dir = match args {
+        [] => {
+            let home = env::home_dir()
+                .ok_or_else(|| "cannot find the home directory; pass `--to DIR`".to_string())?;
+            home.join(".local/bin")
+        }
+        ["--to", dir] => PathBuf::from(dir),
+        _ => return Err(format!("`handoff install [--to DIR]`\n\n{HELP}")),
+    };
+    let exe = env::current_exe().map_err(|err| format!("cannot locate this binary: {err}"))?;
+    let name = exe
+        .file_name()
+        .ok_or_else(|| format!("{} has no file name", exe.display()))?;
+    let dest = dir.join(name);
+
+    if same_file(&exe, &dest) {
+        println!("already installed: {}", dest.display());
+        return Ok(());
+    }
+    fs::create_dir_all(&dir).map_err(|err| format!("cannot create {}: {err}", dir.display()))?;
+    let tmp = dir.join(format!(".{}.tmp", name.to_string_lossy()));
+    fs::copy(&exe, &tmp).map_err(|err| format!("cannot copy to {}: {err}", tmp.display()))?;
+    swap_in(&tmp, &dest)?;
+    println!("installed {}", dest.display());
+
+    let on_path = env::split_paths(&env::var_os("PATH").unwrap_or_default())
+        .any(|path| same_file(&path, &dir));
+    if !on_path {
+        println!(
+            "It is not on PATH; add this to your shell profile:\n  export PATH=\"{}:$PATH\"",
+            dir.display()
+        );
+    }
+    Ok(())
+}
+
+/// Whether two paths name the same existing file.
+fn same_file(a: &Path, b: &Path) -> bool {
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
 }
 
 fn init(rest: &[&str]) -> Result<(), String> {
@@ -735,6 +787,8 @@ fn run(args: &[&str]) -> Result<bool, String> {
         ["add", rest @ ..] => add(rest)?,
         ["rm", rest @ ..] => remove(rest)?,
         ["check"] => return check(),
+        ["install", rest @ ..] => install(rest)?,
+        ["--version" | "-V"] => println!("handoff {}", env!("CARGO_PKG_VERSION")),
         [command, ..] => return Err(format!("unknown command `{command}`\n\n{HELP}")),
     }
     Ok(true)

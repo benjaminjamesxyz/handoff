@@ -1,7 +1,7 @@
 <!-- handoff:v1 -->
 # Handoff: handoff CLI: keep HANDOFF.md current for AI agents
 
-Updated: 2026-11-29T19:25:41Z · branch `master` · no commits yet
+Updated: 2026-11-29T19:30:50Z · branch `master` · HEAD `22a16c5` · tree: dirty (3 paths)
 
 > **Next agent:** read this whole file before changing anything, then run `handoff check`.
 > Where this file and the repo disagree, trust the repo. Record every finding as you go
@@ -11,8 +11,8 @@ Updated: 2026-11-29T19:25:41Z · branch `master` · no commits yet
 - A dependency-free Rust CLI that creates HANDOFF.md and records each finding into it, so a fresh agent repeats no settled decision and no dead end — done when: cargo clippy -D warnings and cargo test are clean, and `handoff check` passes on this repo <!-- 2026-11-29T19:24:34Z no-head -->
 
 ## Next steps
-- Decide with the user whether to run cargo install --path . so `handoff` is on PATH <!-- 2026-11-29T19:24:34Z no-head -->
 - Optional, not built: a session-start hook (omp or Claude Code) that runs `handoff check` automatically <!-- 2026-11-29T19:24:34Z no-head -->
+- Run `handoff install` when the user wants the binary on PATH (default ~/.local/bin, or --to DIR) <!-- 2026-11-29T19:30:43Z 22a16c5 -->
 
 ## Tried and failed — do not retry
 - Passing format_args! from a match arm into warn(fmt::Arguments) — why it failed: E0716/E0597: the temporary is freed at the end of the arm; warn takes impl Display and the arms call format! instead <!-- 2026-11-29T19:24:34Z no-head -->
@@ -31,13 +31,13 @@ Updated: 2026-11-29T19:25:41Z · branch `master` · no commits yet
 - Never put secrets in HANDOFF.md; name where they live <!-- 2026-11-29T19:24:34Z no-head -->
 
 ## Gotchas
+- Removing an entry by number after an earlier add or rm reordered its section: entry 1 was Lint, not Tests — workaround: remove by a unique substring, e.g. handoff rm verify Lint <!-- 2026-11-29T19:30:50Z 22a16c5 -->
 
 ## Done — do not redo
-- init, add, rm, check implemented in src/main.rs — verified by: cargo test: 4 unit + 4 CLI tests pass; clippy -D warnings clean on rustc 1.100.0 <!-- 2026-11-29T19:25:41Z no-head -->
+- init, add, rm, check, install implemented in src/main.rs — verified by: cargo test: 4 unit + 5 CLI tests pass; clippy -D warnings clean on rustc 1.100.0 <!-- 2026-11-29T19:30:43Z 22a16c5 -->
 
 ## How to verify
-- Lint — run: `cargo clippy --all-targets --all-features -- -D warnings` — expect: Finished, no warnings <!-- 2026-11-29T19:24:34Z no-head -->
-- Tests — run: `cargo test` — expect: 8 tests pass in about 1s <!-- 2026-11-29T19:25:41Z no-head -->
+- Tests — run: `cargo test` — expect: 9 tests pass in about 1s <!-- 2026-11-29T19:30:50Z 22a16c5 -->
+- Lint — run: `cargo clippy --all-targets --all-features -- -D warnings` — expect: Finished, no warnings <!-- 2026-11-29T19:30:50Z 22a16c5 -->
 
 ## Open questions
-- Install into ~/.cargo/bin with cargo install --path .? Not done: it changes the user's PATH and the name may collide with another handoff tool <!-- 2026-11-29T19:25:41Z no-head -->

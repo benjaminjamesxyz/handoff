@@ -2,7 +2,7 @@
 
 use std::{
     fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Command, Output},
     sync::atomic::{AtomicUsize, Ordering},
 };
@@ -343,4 +343,55 @@ fn check_flags_secrets_and_bloat() {
     }
     let said = all_output(&dir.fails(&["check"]));
     assert!(said.contains("over the budget"), "{said}");
+}
+
+#[test]
+fn install_puts_a_working_binary_in_the_target_directory() {
+    let dir = Scratch::new();
+    let bin = dir.0.join("bin");
+    let to = bin.to_str().unwrap();
+    let said = all_output(&dir.ok(&["install", "--to", to]));
+    assert!(said.contains("is not on PATH"), "{said}");
+    dir.fails(&["install", "--into", to]);
+
+    let version = |exe: &Path| {
+        let out = Command::new(exe)
+            .arg("--version")
+            .output()
+            .expect("run installed copy");
+        assert!(out.status.success(), "{}", all_output(&out));
+        all_output(&out)
+    };
+    let installed = bin.join("handoff");
+    assert!(
+        version(&installed).starts_with("handoff "),
+        "{}",
+        version(&installed)
+    );
+
+    // Running the installed copy again changes nothing.
+    let out = Command::new(&installed)
+        .args(["install", "--to", to])
+        .output()
+        .unwrap();
+    let said = all_output(&out);
+    assert!(
+        out.status.success() && said.contains("already installed"),
+        "{said}"
+    );
+
+    // A stale copy is replaced.
+    fs::write(&installed, "not a binary").unwrap();
+    dir.ok(&["install", "--to", to]);
+    assert!(version(&installed).starts_with("handoff "));
+
+    // Without --to it lands in ~/.local/bin.
+    let out = Command::new(EXE)
+        .current_dir(&dir.0)
+        .env("HOME", &dir.0)
+        .arg("install")
+        .output()
+        .unwrap();
+    let said = all_output(&out);
+    assert!(dir.0.join(".local/bin/handoff").is_file(), "{said}");
 }
