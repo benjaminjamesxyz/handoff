@@ -1,6 +1,8 @@
 //! `handoff` creates and maintains `HANDOFF.md`: the brief a fresh AI coding
 //! agent reads before touching a project, so that it repeats no settled
-//! decision and retries no dead end.
+//! decision and retries no dead end. It wires the procedure into the
+//! instruction files agents read and, where the harness has hooks, refuses to
+//! let a session stop on a stale file.
 
 use std::{
     env, fmt, fs,

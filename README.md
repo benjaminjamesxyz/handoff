@@ -78,7 +78,7 @@ The next session reads it and knows, without asking: not to propose Redis, not t
 | `handoff install [--to DIR]` | Copy the binary onto `PATH` (default `~/.local/bin`). |
 | `handoff --version` | Print the version. |
 
-Every command exits `0` on success and `1` otherwise, so an agent can tell when a recording failed.
+Every command exits `0` on success and `1` otherwise, so an agent can tell when a recording failed. The one exception is `handoff hook stop`, which exits `2` when it refuses to let a session stop.
 
 ## What can be recorded
 
