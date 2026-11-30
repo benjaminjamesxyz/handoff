@@ -10,7 +10,7 @@ A coding agent starts every session with no memory of the last one. Whatever it 
 
 ```bash
 tar -xzf handoff-0.1.0-x86_64-unknown-linux-gnu.tar.gz
-./handoff-0.1.0-x86_64-unknown-linux-gnu/handoff install     # copies the binary to ~/.local/bin
+./handoff-0.1.0-x86_64-unknown-linux-gnu/handoff install     # onto PATH, and wired into omp
 handoff --version
 ```
 
@@ -22,11 +22,11 @@ Releases cover Linux and macOS, on x86_64 and arm64.
 git clone https://github.com/benjaminjamesxyz/handoff.git
 cd handoff
 cargo build --release
-target/release/handoff install     # copies the binary to ~/.local/bin
+target/release/handoff install     # onto PATH, and wired into omp
 handoff --version
 ```
 
-`cargo install --path .` works too. `handoff install --to DIR` puts the binary somewhere else.
+`handoff install` does two things: it copies the binary onto `PATH`, and it wires omp at user level (see below). `cargo install --path .` only builds and installs the binary. `handoff install --to DIR` puts the binary somewhere else.
 
 ## Quick start
 
@@ -83,9 +83,9 @@ The next session reads it and knows, without asking: not to propose Redis, not t
 | `handoff rm KIND [NUMBER\|TEXT]` | Remove an entry. With neither, list them. |
 | `handoff check` | Compare the file with git; flag staleness, secrets and size. |
 | `handoff wire [--no-hooks]` | Put the procedure into the instruction files agents read, and the hooks into the harnesses that have them. |
-| `handoff unwire` | Remove the hooks. The instruction files stay as they are. |
+| `handoff unwire [--global]` | Remove this project's hooks; the instruction files stay. `--global` removes omp's user-level wiring instead. |
 | `handoff hook EVENT` | What those hooks run: `prompt`, `stop` or `failure`. |
-| `handoff install [--to DIR]` | Copy the binary onto `PATH` (default `~/.local/bin`). |
+| `handoff install [--to DIR]` | Copy the binary onto `PATH` (default `~/.local/bin`) and wire omp for every project. |
 | `handoff --version` | Print the version. |
 
 Every command exits `0` on success and `1` otherwise, so an agent can tell when a recording failed. The one exception is `handoff hook stop`, which exits `2` when it refuses to let a session stop.
@@ -146,8 +146,10 @@ Nobody has to remember to run these commands. `handoff init` does two things so 
 
 - Existing settings are merged, never replaced. What was there stays.
 - If `handoff` is not on `PATH`, every hook stays silent. Run `handoff install` first.
-- `handoff wire --no-hooks` installs only the instructions. `handoff unwire` removes the hooks and keeps the instructions.
+- `handoff wire --no-hooks` installs only the instructions. `handoff unwire` removes the hooks and keeps the instructions; `handoff unwire --global` removes omp's user-level wiring.
 - A turn that changed nothing in the repository is never held up.
+
+omp can also be wired once, at user level: `handoff install` puts the same hook in `~/.omp/agent/hooks/pre/handoff.ts` and the procedure in `~/.omp/agent/AGENTS.md`. From then on every omp session follows it in any project that has a `HANDOFF.md`, whether or not that project was wired. In a project without one the hooks stay silent, and the procedure says to run `handoff init` when the user wants to start using it. `handoff unwire --global` undoes this.
 
 ## Design notes
 

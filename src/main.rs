@@ -47,11 +47,9 @@ const INSTRUCTION_FILES: &[(&str, bool)] = &[
     (".claude/CLAUDE.md", false),
     ("GEMINI.md", false),
 ];
-/// Sent with every request by every agent, so it stays short; the syntax lives in `--help`.
-const PROCEDURE: &str = r##"## Handoff procedure (maintained by `handoff wire`, not by hand)
-`HANDOFF.md` is what earlier sessions learned: settled decisions, dead ends and their reasons. Follow this without being asked; nobody will remind you.
-1. First action of every session: read `HANDOFF.md`, then run `handoff check`. Where the file and the repo disagree, trust the repo.
-2. Never retry anything under "Tried and failed". Never reopen anything under "Decisions" without a new reason. Obey "Rules and constraints".
+/// The procedure's shared part. Sent with every request, so it stays short; the syntax
+/// lives in `--help`.
+const PROCEDURE_BODY: &str = r##"2. Never retry anything under "Tried and failed". Never reopen anything under "Decisions" without a new reason. Obey "Rules and constraints".
 3. Record findings as they happen, not at the end, with `handoff add KIND TEXT [flags]` (kinds and flags: `handoff --help`), in the same step as the work they describe:
    - you start a task: `goal "..." --done "the check that proves it"`
    - an approach, command or library fails you: `fail "what was tried" --why "why it failed"`
@@ -65,6 +63,28 @@ const PROCEDURE: &str = r##"## Handoff procedure (maintained by `handoff wire`, 
 4. Before ending a turn with work unfinished, make `Next steps` name the exact next action (`handoff add next "..."`; `handoff rm next TEXT` for steps that are done).
 5. Keep `HANDOFF.md` under 200 lines and free of secrets."##;
 
+/// Where a procedure block lives: in one project's instruction files, or in omp's user-level
+/// instructions, where it applies to every project that has a `HANDOFF.md`.
+#[derive(Clone, Copy, PartialEq)]
+enum Scope {
+    Project,
+    Global,
+}
+
+fn procedure(scope: Scope) -> String {
+    let opening = match scope {
+        Scope::Project => {
+            "`HANDOFF.md` is what earlier sessions learned: settled decisions, dead ends and their reasons. Follow this without being asked; nobody will remind you.\n1. First action of every session: read `HANDOFF.md`, then run `handoff check`. Where the file and the repo disagree, trust the repo."
+        }
+        Scope::Global => {
+            "`handoff` keeps a `HANDOFF.md` in the projects that use it: what earlier sessions learned, settled decisions, dead ends and their reasons. When the working directory has a `HANDOFF.md`, follow this without being asked; nobody will remind you. To start using it in a project, run `handoff init \"TITLE\"`.\n1. First action of every session in such a project: read `HANDOFF.md`, then run `handoff check`. Where the file and the repo disagree, trust the repo."
+        }
+    };
+    format!(
+        "## Handoff procedure (maintained by `handoff`, not by hand)\n{opening}\n{PROCEDURE_BODY}"
+    )
+}
+
 const HELP: &str = "handoff — keep HANDOFF.md, the brief a fresh AI agent reads before working
 
   handoff init [TITLE]            create HANDOFF.md and wire the procedure and hooks
@@ -72,9 +92,9 @@ const HELP: &str = "handoff — keep HANDOFF.md, the brief a fresh AI agent read
   handoff rm KIND [NUMBER|TEXT]   remove an entry; with neither, list them
   handoff check                   compare the file with git; flag staleness, secrets, size
   handoff wire [--no-hooks]       put the procedure into instruction files and hooks into agent settings
-  handoff unwire                  remove the hooks again; the instruction files stay
+  handoff unwire [--global]        remove the hooks again; --global: omp's user-level wiring
   handoff hook EVENT              what those hooks run: prompt, stop or failure
-  handoff install [--to DIR]      copy this binary onto PATH (default: ~/.local/bin)
+  handoff install [--to DIR]      copy this binary onto PATH and wire omp for every project
   handoff --version               print the version
 
 KIND       records                     FLAGS
@@ -498,21 +518,27 @@ fn install(args: &[&str]) -> Result<(), String> {
 
     if same_file(&exe, &dest) {
         println!("already installed: {}", dest.display());
-        return Ok(());
+    } else {
+        fs::create_dir_all(&dir)
+            .map_err(|err| format!("cannot create {}: {err}", dir.display()))?;
+        let tmp = dir.join(format!(".{}.tmp", name.to_string_lossy()));
+        fs::copy(&exe, &tmp).map_err(|err| format!("cannot copy to {}: {err}", tmp.display()))?;
+        swap_in(&tmp, &dest)?;
+        println!("installed {}", dest.display());
+        let on_path = env::split_paths(&env::var_os("PATH").unwrap_or_default())
+            .any(|path| same_file(&path, &dir));
+        if !on_path {
+            println!(
+                "It is not on PATH; add this to your shell profile:\n  export PATH=\"{}:$PATH\"",
+                dir.display()
+            );
+        }
     }
-    fs::create_dir_all(&dir).map_err(|err| format!("cannot create {}: {err}", dir.display()))?;
-    let tmp = dir.join(format!(".{}.tmp", name.to_string_lossy()));
-    fs::copy(&exe, &tmp).map_err(|err| format!("cannot copy to {}: {err}", tmp.display()))?;
-    swap_in(&tmp, &dest)?;
-    println!("installed {}", dest.display());
-
-    let on_path = env::split_paths(&env::var_os("PATH").unwrap_or_default())
-        .any(|path| same_file(&path, &dir));
-    if !on_path {
-        println!(
-            "It is not on PATH; add this to your shell profile:\n  export PATH=\"{}:$PATH\"",
-            dir.display()
-        );
+    // A binary on PATH is only half of it: omp must also know to use it, in every project.
+    let mut report = Vec::new();
+    wire_omp_global(&mut report)?;
+    for line in report {
+        println!("{line}");
     }
     Ok(())
 }
@@ -532,12 +558,12 @@ enum Wiring {
     Missing,
 }
 
-fn procedure_block() -> String {
-    format!("{BLOCK_START}\n{PROCEDURE}\n{BLOCK_END}")
+fn procedure_block(scope: Scope) -> String {
+    format!("{BLOCK_START}\n{}\n{BLOCK_END}", procedure(scope))
 }
 
-fn wiring(text: &str) -> Wiring {
-    if text.contains(&procedure_block()) {
+fn wiring(text: &str, scope: Scope) -> Wiring {
+    if text.contains(&procedure_block(scope)) {
         Wiring::Current
     } else if text.contains(BLOCK_PREFIX) {
         Wiring::Stale
@@ -547,12 +573,9 @@ fn wiring(text: &str) -> Wiring {
 }
 
 /// `text` with the current procedure block, where an old one was or after everything else.
-fn wired(text: &str) -> String {
-    let block = procedure_block();
-    let old = text
-        .find(BLOCK_PREFIX)
-        .zip(text.find(BLOCK_END))
-        .filter(|&(start, end)| start < end);
+fn wired(text: &str, scope: Scope) -> String {
+    let block = procedure_block(scope);
+    let old = block_bounds(text);
     let Some((start, end)) = old else {
         let mut out = text.trim_end_matches('\n').to_string();
         if !out.is_empty() {
@@ -564,6 +587,28 @@ fn wired(text: &str) -> String {
     let after = &text[end..];
     let gap = if after.starts_with('\n') { "" } else { "\n" };
     format!("{}{block}{gap}{after}", &text[..start])
+}
+
+/// `text` without its procedure block and the blank line that separated it.
+fn unwired(text: &str) -> String {
+    let Some((start, end)) = block_bounds(text) else {
+        return text.to_string();
+    };
+    let after = text[end..].strip_prefix('\n').unwrap_or("");
+    let before = text[..start].trim_end_matches('\n');
+    match (before, after) {
+        ("", "") => String::new(),
+        ("", rest) => format!("{rest}\n"),
+        (head, "") => format!("{head}\n"),
+        (head, rest) => format!("{head}\n\n{rest}"),
+    }
+}
+
+/// Start and end (past the end marker) of the block in `text`, if a whole one is there.
+fn block_bounds(text: &str) -> Option<(usize, usize)> {
+    let start = text.find(BLOCK_PREFIX)?;
+    let end = text[start..].find(BLOCK_END)? + start + BLOCK_END.len();
+    Some((start, end))
 }
 
 const CLAUDE_SETTINGS: &str = ".claude/settings.json";
@@ -597,8 +642,8 @@ fn wire(hooks: bool) -> Result<Vec<String>, String> {
             Err(err) if err.kind() == io::ErrorKind::NotFound => String::new(),
             Err(err) => return Err(format!("cannot read {file}: {err}")),
         };
-        if wiring(&text) != Wiring::Current {
-            write_atomic(path, &wired(&text))?;
+        if wiring(&text, Scope::Project) != Wiring::Current {
+            write_atomic(path, &wired(&text, Scope::Project))?;
             report.push(format!("wired the procedure into {file}"));
         }
         carriers.push(file);
@@ -660,8 +705,13 @@ fn wire_hooks(report: &mut Vec<String>) -> Result<(), String> {
     Ok(())
 }
 
-/// Remove the hooks; the instruction files stay as they are.
-fn unwire() -> Result<(), String> {
+/// Remove the hooks from this project, or with `--global` omp's user-level wiring instead.
+fn unwire(flags: &[&str]) -> Result<(), String> {
+    match flags {
+        [] => {}
+        ["--global"] => return unwire_omp_global(),
+        _ => return Err(format!("`handoff unwire [--global]`\n\n{HELP}")),
+    }
     if fs::read_to_string(CLAUDE_SETTINGS).is_ok_and(|text| text.contains(HOOK_COMMAND)) {
         let mut settings = read_settings()?;
         let mut hooks = settings["hooks"].as_object().cloned().unwrap_or_default();
@@ -679,6 +729,70 @@ fn unwire() -> Result<(), String> {
     if Path::new(OMP_HOOK).exists() {
         fs::remove_file(OMP_HOOK).map_err(|err| format!("cannot remove {OMP_HOOK}: {err}"))?;
         println!("removed {OMP_HOOK}");
+    }
+    Ok(())
+}
+
+/// omp's user directory: its instructions and hooks apply to every omp session.
+fn omp_agent_dir() -> Result<PathBuf, String> {
+    if let Some(dir) = env::var_os("PI_CODING_AGENT_DIR") {
+        return Ok(PathBuf::from(dir));
+    }
+    env::home_dir()
+        .map(|home| home.join(".omp/agent"))
+        .ok_or_else(|| "cannot find omp's user directory; set PI_CODING_AGENT_DIR".to_string())
+}
+
+/// Make omp follow the procedure in every project that has a `HANDOFF.md`: a user-level hook,
+/// and the procedure block in omp's user-level instructions.
+fn wire_omp_global(report: &mut Vec<String>) -> Result<(), String> {
+    let agent = omp_agent_dir()?;
+    let hook = agent.join("hooks/pre/handoff.ts");
+    if fs::read_to_string(&hook).ok().as_deref() != Some(OMP_HOOK_SOURCE) {
+        fs::create_dir_all(hook.parent().expect("a file path has a parent"))
+            .map_err(|err| format!("cannot create the directory of {}: {err}", hook.display()))?;
+        write_atomic(&hook, OMP_HOOK_SOURCE)?;
+        report.push(format!(
+            "wired the omp hook {} (every omp session)",
+            hook.display()
+        ));
+    }
+    let agents = agent.join("AGENTS.md");
+    let text = match fs::read_to_string(&agents) {
+        Ok(text) => text,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => String::new(),
+        Err(err) => return Err(format!("cannot read {}: {err}", agents.display())),
+    };
+    if wiring(&text, Scope::Global) != Wiring::Current {
+        write_atomic(&agents, &wired(&text, Scope::Global))?;
+        report.push(format!(
+            "wired the procedure into {} (every omp session)",
+            agents.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Undo `wire_omp_global`. Whatever else is in omp's user-level instructions stays.
+fn unwire_omp_global() -> Result<(), String> {
+    let agent = omp_agent_dir()?;
+    let hook = agent.join("hooks/pre/handoff.ts");
+    if fs::read_to_string(&hook).is_ok_and(|text| text == OMP_HOOK_SOURCE) {
+        fs::remove_file(&hook).map_err(|err| format!("cannot remove {}: {err}", hook.display()))?;
+        println!("removed {}", hook.display());
+    }
+    let agents = agent.join("AGENTS.md");
+    if let Ok(text) = fs::read_to_string(&agents)
+        && text.contains(BLOCK_PREFIX)
+    {
+        let rest = unwired(&text);
+        if rest.is_empty() {
+            fs::remove_file(&agents)
+                .map_err(|err| format!("cannot remove {}: {err}", agents.display()))?;
+        } else {
+            write_atomic(&agents, &rest)?;
+        }
+        println!("removed the procedure from {}", agents.display());
     }
     Ok(())
 }
@@ -765,10 +879,15 @@ fn update_hooks(hooks: &mut serde_json::Map<String, Value>, add: bool) -> bool {
 fn hook_carriers() -> Vec<&'static str> {
     let claude = fs::read_to_string(CLAUDE_SETTINGS).is_ok_and(|text| text.contains(HOOK_COMMAND));
     let omp = Path::new(OMP_HOOK).is_file();
-    [claude.then_some("Claude Code"), omp.then_some("omp")]
-        .into_iter()
-        .flatten()
-        .collect()
+    let omp_user = omp_agent_dir().is_ok_and(|agent| agent.join("hooks/pre/handoff.ts").is_file());
+    [
+        claude.then_some("Claude Code"),
+        omp.then_some("omp"),
+        omp_user.then_some("omp (every project)"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
 }
 
 /// Whether a command of this name can be found on PATH.
@@ -1122,7 +1241,8 @@ fn audit() -> Result<Audit, String> {
         if !create && !path.exists() {
             continue;
         }
-        match fs::read_to_string(path).map_or(Wiring::Missing, |text| wiring(&text)) {
+        match fs::read_to_string(path).map_or(Wiring::Missing, |text| wiring(&text, Scope::Project))
+        {
             Wiring::Current => audit.carriers.push(file),
             _ => audit.other.push(format!(
                 "{file} lacks the current handoff procedure; run `handoff wire`"
@@ -1301,7 +1421,7 @@ fn run(args: &[&str]) -> Result<i32, String> {
                 println!("{line}");
             }
         }
-        ["unwire"] => unwire()?,
+        ["unwire", flags @ ..] => unwire(flags)?,
         ["hook", event] => return hook(event),
         ["install", rest @ ..] => install(rest)?,
         ["--version" | "-V"] => println!("handoff {}", env!("CARGO_PKG_VERSION")),

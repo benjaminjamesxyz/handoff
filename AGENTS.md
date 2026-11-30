@@ -1,5 +1,5 @@
 <!-- handoff:procedure v1 -->
-## Handoff procedure (maintained by `handoff wire`, not by hand)
+## Handoff procedure (maintained by `handoff`, not by hand)
 `HANDOFF.md` is what earlier sessions learned: settled decisions, dead ends and their reasons. Follow this without being asked; nobody will remind you.
 1. First action of every session: read `HANDOFF.md`, then run `handoff check`. Where the file and the repo disagree, trust the repo.
 2. Never retry anything under "Tried and failed". Never reopen anything under "Decisions" without a new reason. Obey "Rules and constraints".

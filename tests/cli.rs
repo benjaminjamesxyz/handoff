@@ -66,6 +66,8 @@ impl Scratch {
     fn handoff(&self, args: &[&str]) -> Output {
         Command::new(EXE)
             .current_dir(&self.0)
+            // omp's user directory, so `install` never touches the real one.
+            .env("PI_CODING_AGENT_DIR", self.0.join("omp-agent"))
             .args(args)
             .output()
             .expect("run handoff")
@@ -372,6 +374,7 @@ fn install_puts_a_working_binary_in_the_target_directory() {
 
     // Running the installed copy again changes nothing.
     let out = Command::new(&installed)
+        .env("PI_CODING_AGENT_DIR", dir.0.join("omp-agent"))
         .args(["install", "--to", to])
         .output()
         .unwrap();
@@ -386,15 +389,50 @@ fn install_puts_a_working_binary_in_the_target_directory() {
     dir.ok(&["install", "--to", to]);
     assert!(version(&installed).starts_with("handoff "));
 
-    // Without --to it lands in ~/.local/bin.
-    let out = Command::new(EXE)
-        .current_dir(&dir.0)
-        .env("HOME", &dir.0)
-        .arg("install")
-        .output()
-        .unwrap();
-    let said = all_output(&out);
+    // Without --to it lands in ~/.local/bin, and omp is wired for every project.
+    let install_default = || {
+        let out = Command::new(EXE)
+            .current_dir(&dir.0)
+            .env("HOME", &dir.0)
+            .env("PI_CODING_AGENT_DIR", dir.0.join("omp-agent"))
+            .arg("install")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", all_output(&out));
+        all_output(&out)
+    };
+    let said = install_default();
     assert!(dir.0.join(".local/bin/handoff").is_file(), "{said}");
+    let agent = dir.0.join("omp-agent");
+    assert_eq!(
+        fs::read_to_string(agent.join("hooks/pre/handoff.ts")).unwrap(),
+        include_str!("../hooks/omp-handoff.ts")
+    );
+    let agents = fs::read_to_string(agent.join("AGENTS.md")).unwrap();
+    assert!(
+        agents.contains("When the working directory has a `HANDOFF.md`")
+            && agents.contains("handoff init"),
+        "{agents}"
+    );
+    let second = install_default();
+    // The binary is copied again (it is the test executable, not the installed file); the omp
+    // wiring is already in place and is left alone.
+    assert!(!second.contains("wired"), "{second}");
+    assert_eq!(fs::read_to_string(agent.join("AGENTS.md")).unwrap(), agents);
+
+    // `unwire --global` removes the omp wiring and keeps the user's own instructions.
+    fs::write(
+        agent.join("AGENTS.md"),
+        format!("# My omp rules\n\n{agents}"),
+    )
+    .unwrap();
+    dir.ok(&["unwire", "--global"]);
+    assert!(!agent.join("hooks/pre/handoff.ts").exists());
+    assert_eq!(
+        fs::read_to_string(agent.join("AGENTS.md")).unwrap(),
+        "# My omp rules\n"
+    );
+    dir.fails(&["unwire", "--everywhere"]);
 }
 
 #[test]
